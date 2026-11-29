@@ -408,23 +408,70 @@ private fun BanBanner2(
 }
 
 // =============================== 主要问卷
+
+// 拼 JS 参数用
+private fun jsStr(s: String): String = buildString {
+    append('"')
+    for (c in s) when (c) {
+        '\\' -> append("\\\\")
+        '"' -> append("\\\"")
+        '\n' -> append("\\n")
+        '\r' -> append("\\r")
+        else -> append(c)
+    }
+    append('"')
+}
+
+private fun jsNum(s: String): String {
+    val n = s.toDoubleOrNull() ?: return "0"
+    return if (n == n.toLong().toDouble()) n.toLong().toString() else n.toString()
+}
+
+/**
+ * ZlexQ 没有直链，必须在官网问卷页里由站点自己的 JS 拉起：
+ * 先关掉弹窗，再调 `checkZlexqProfile(pid, payout, loi)`（它会先问画像题，再 POST launch_zlexq）。
+ * csrf 由页面自己生成、有效期极短，所以只能在页面上下文里提交。
+ */
+private fun zlexqLaunchJs(id: String, payout: String, loi: String): String = """
+    (function(){
+      var tries = 0, launched = false;
+      function tick(){
+        // 站点用 showPushModal/closePushModal 弹「推荐」推送窗，会挡住问卷启动
+        try { if (typeof closePushModal === 'function') closePushModal(); } catch (e) {}
+        if (!launched) {
+          if (typeof zlexqLaunchForm === 'function') {
+            try { zlexqLaunchForm(${jsStr(id)}, ${jsNum(payout)}, ${jsNum(loi)}); launched = true; } catch (e) {}
+          } else if (typeof checkZlexqProfile === 'function') {
+            try { checkZlexqProfile(${jsStr(id)}, ${jsNum(payout)}, ${jsNum(loi)}); launched = true; } catch (e) {}
+          }
+        }
+        if (tries++ < 6) { setTimeout(tick, 700); }
+      }
+      setTimeout(tick, 800);
+    })();
+""".trimIndent()
+
 @Composable
 private fun SurveysScreen(vm: MainViewModel, modifier: Modifier) {
     val s by vm.surveys.collectAsState()
     // 进行中的问卷：非空时在该页内以内嵌 WebView 打开
     var activeSurvey by rememberSaveable { mutableStateOf<String?>(null) }
+    var activeJs by rememberSaveable { mutableStateOf<String?>(null) }
     val running = activeSurvey
 
     if (running != null) {
         // 问卷 WebView 打开时，返回键先关问卷，不触发「再按一次退出」。
         BackHandler {
             activeSurvey = null
+            activeJs = null
             vm.loadSurveys()
         }
         SurveyWebScreen(
             startUrl = running,
+            launchJs = activeJs,
             onClose = {
                 activeSurvey = null
+                activeJs = null
                 vm.loadSurveys()
             },
             modifier = modifier
@@ -531,7 +578,16 @@ private fun SurveysScreen(vm: MainViewModel, modifier: Modifier) {
             } else {
                 LazyColumn(Modifier.fillMaxSize()) {
                     itemsIndexed(s.shown) { _, item ->
-                        SurveyCard(item) { url -> activeSurvey = url }
+                        SurveyCard(item) { sp ->
+                            if (sp.url.isNotBlank()) {
+                                activeSurvey = sp.url
+                                activeJs = null
+                            } else {
+                                // ZlexQ：没有直链，打开官网问卷页并由页面自己的 JS 拉起
+                                activeSurvey = AppConfig.SITE_SURVEYS_PAGE
+                                activeJs = zlexqLaunchJs(sp.surveyId, sp.reward, sp.loi)
+                            }
+                        }
                     }
                     item { Spacer(Modifier.height(24.dp)) }
                 }
@@ -570,7 +626,7 @@ private fun StarRating(rating: Double, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun SurveyCard(item: SurveyItem, onStart: (String) -> Unit) {
+private fun SurveyCard(item: SurveyItem, onStart: (SurveyItem) -> Unit) {
     Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
         Column(Modifier.padding(12.dp)) {
             Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween,
@@ -622,10 +678,14 @@ private fun SurveyCard(item: SurveyItem, onStart: (String) -> Unit) {
                     }
                 }
             }
-            if (item.url.isNotBlank()) {
+            // ZlexQ 的响应里没有直链（link 为空串），要用站点 launch_zlexq 换真实地址
+            val isZlexq = item.providerKey.equals("zlexq", true)
+            if (item.url.isNotBlank() || isZlexq) {
                 Spacer(Modifier.height(8.dp))
-                OutlinedButton(onClick = { onStart(item.url) },
-                    modifier = Modifier.fillMaxWidth()) { Text("开始问卷") }
+                OutlinedButton(
+                    onClick = { onStart(item) },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("开始问卷") }
             }
         }
     }

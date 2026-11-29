@@ -10,7 +10,9 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,11 +21,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,6 +38,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.delay
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayInputStream
@@ -285,20 +290,43 @@ private fun SurveyResultBanner(
 fun SurveyWebScreen(
     startUrl: String,
     onClose: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    // 页面加载完后要执行的 JS（ZlexQ 用：没有直链，必须在站点页面里触发）
+    launchJs: String? = null
 ) {
+    // 每次打开只注入一次，刷新不重复触发
+    var jsFired by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
     var shownUrl by remember { mutableStateOf(startUrl) }
     var webRef by remember { mutableStateOf<WebView?>(null) }
     // 问卷完成/退出回调：非空时在顶部展示状态提示条
     var result by remember { mutableStateOf<SurveyResult?>(null) }
+    // 需要注入 JS 启动（ZlexQ）时，先把 WebView 藏起来：站点问卷列表页只是「跳板」，
+    // 用户不该看到它，等真正跳到问卷域名（离开 moonbazaar.xyz）再显示。
+    var webShown by remember { mutableStateOf(launchJs.isNullOrBlank()) }
+
+    fun isLandingPage(url: String?): Boolean {
+        val host = url?.let { Uri.parse(it).host }.orEmpty()
+        return host.isBlank() || host.endsWith("moonbazaar.xyz")
+    }
+
+    // 兜底：万一站点一直不回问卷页（弹窗、出错），15 秒后也把页面放出来
+    if (!launchJs.isNullOrBlank()) {
+        LaunchedEffect(Unit) {
+            delay(15_000L)
+            if (!webShown) {
+                webShown = true
+                webRef?.visibility = View.VISIBLE
+            }
+        }
+    }
 
     // 注意：必须接收调用方的 modifier（Scaffold 的 innerPadding），
     // 否则本页自己的标题栏会被 Scaffold 顶栏盖住而"消失"。
     Column(modifier.fillMaxSize()) {
         // 顶部：返回 / 刷新 / 当前域名 / 加载指示
         WebViewTopBar(
-            title = Uri.parse(shownUrl).host ?: shownUrl,
+            title = if (webShown) (Uri.parse(shownUrl).host ?: shownUrl) else "问卷",
             loading = loading,
             onRefresh = { webRef?.reload() },
             onClose = onClose
@@ -316,9 +344,10 @@ fun SurveyWebScreen(
             )
         }
 
+        Box(Modifier.fillMaxWidth().weight(1f)) {
         AndroidView(
             // 占满标题栏以下的剩余空间（不要用 fillMaxSize，否则会超出可视区域）
-            modifier = Modifier.fillMaxWidth().weight(1f),
+            modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 WebView(ctx).apply {
                     webRef = this
@@ -391,17 +420,28 @@ fun SurveyWebScreen(
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                             loading = true
                             if (url != null) shownUrl = url
+                            if (!isLandingPage(url)) webShown = true
                         }
 
                         // 页面已经画出第一帧内容：此时再显示 WebView，避免白屏闪烁。
+                        // 需要注入 JS 启动时（ZlexQ），跳板页（moonbazaar.xyz）保持隐藏。
                         override fun onPageCommitVisible(view: WebView?, url: String?) {
-                            if (view != null) view.visibility = View.VISIBLE
+                            if (view != null && webShown && !isLandingPage(url)) {
+                                view.visibility = View.VISIBLE
+                            }
                         }
 
                         override fun onPageFinished(view: WebView?, url: String?) {
                             loading = false
                             if (url != null) shownUrl = url
-                            view?.visibility = View.VISIBLE
+                            if (!isLandingPage(url)) webShown = true
+                            if (view != null && webShown) view.visibility = View.VISIBLE
+                            if (!jsFired && !launchJs.isNullOrBlank() && view != null) {
+                                jsFired = true
+                                view.postDelayed({
+                                    runCatching { view.evaluateJavascript(launchJs, null) }
+                                }, 1200L)
+                            }
                         }
                     }
 
@@ -409,5 +449,21 @@ fun SurveyWebScreen(
                 }
             }
         )
+
+            // 跳板页加载期间只显示一个进度提示，不把 moonbazaar.xyz 的页面露出来
+            if (!webShown) {
+                Box(
+                    modifier = Modifier.fillMaxSize()
+                        .background(MaterialTheme.colorScheme.background),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator()
+                        Spacer(Modifier.height(12.dp))
+                        Text("正在进入问卷…", style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+        }
     }
 }
