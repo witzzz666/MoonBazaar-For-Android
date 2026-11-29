@@ -31,7 +31,8 @@ class MoonWorkerApi {
         val httpStatus: Int = -1,
         val body: String = "",         // Worker / 上游原始响应文本
         val replayed: Boolean = false, // Idempotent-Replayed == true
-        val thrown: String? = null     // 本地网络/IO 错误
+        val thrown: String? = null,    // 本地网络/IO 错误
+        val location: String = ""      // 303/302 的 Location（站点跳转用）
     ) {
         val json: JSONObject?
             get() = try {

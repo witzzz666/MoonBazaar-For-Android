@@ -122,6 +122,12 @@ object MoonRepository {
     }
 
     /**
+     * ZlexQ 没有直链（`link` 是空串），必须在站点页面里用 `checkZlexqProfile` 触发，
+     * 且 csrf_token 有效期很短 —— 交给 WebView 里的页面 JS 完成，见 `MoonApp.zlexqLaunchJs`。
+     */
+
+
+    /**
      * 站点 JSON 里只要出现问卷数组就认为拿到了列表。
      *
      * 两种真实形态：
