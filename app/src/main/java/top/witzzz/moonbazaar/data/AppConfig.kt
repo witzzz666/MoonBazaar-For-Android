@@ -31,6 +31,9 @@ object AppConfig {
     // 官网问卷列表接口（PowerShell/PHP 端点，用 zlex_token + PHPSESSID 鉴权，不经 Worker）
     const val SITE_SURVEYS_URL: String = "$SITE_HOME_URL/get_surveys.php"
 
+    // 官网问卷页（表单 action=launch_zlexq 要 POST 到这里，而不是上面的 JSON 接口）
+    const val SITE_SURVEYS_PAGE: String = "$SITE_HOME_URL/surveys"
+
     // Custom-scheme callback resuming the app after OAuth.
     const val CALLBACK_URI: String = "mnb://auth/callback"
 
