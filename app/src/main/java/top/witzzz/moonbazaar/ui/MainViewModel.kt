@@ -14,6 +14,7 @@ import top.witzzz.moonbazaar.data.Account
 import top.witzzz.moonbazaar.data.MbTokenStore
 import top.witzzz.moonbazaar.data.MoonRepository
 import top.witzzz.moonbazaar.data.Session
+import top.witzzz.moonbazaar.data.SiteApi
 import top.witzzz.moonbazaar.data.SiteRefresh
 
 // 登录/会话
@@ -39,7 +40,8 @@ data class AccountInfo(
 data class HomeUi(
     val loading: Boolean = false,
     val gc: String = "—",
-    val account: AccountInfo = AccountInfo()
+    val account: AccountInfo = AccountInfo(),
+    val qualityScore: Int = 0
 )
 
 data class BanState(val banned: Boolean = false, val reason: String = "")
@@ -302,25 +304,15 @@ class MainViewModel : ViewModel() {
     // ===== 会话 =====
     fun refreshAuthState() {
         val token = beginAccountRequest()
-        _authNote.value = "检查会话…"
-        launchInAccountScope { generation ->
-            val (s, err) = MoonRepository.status(token)
-            if (!isCurrentScope(generation)) return@launchInAccountScope
-            when {
-                s == null -> {
-                    _auth.value = AuthUi.LoggedOut
-                    _authNote.value = err.ifEmpty { "无法获取会话" }
-                }
-                !s.sessionValid || !s.hasTokens -> {
-                    _auth.value = AuthUi.LoggedOut
-                    _authNote.value = if (s.sessionValid) "已有会话，尚无用户令牌" else "会话无效，请登录"
-                }
-                else -> {
-                    _auth.value = AuthUi.LoggedIn
-                    _authNote.value = "已登录"
-                }
-            }
+        // Worker API 已弃用：登录态直接看官网 Cookie 在不在。
+        val cookie = siteCookieOf(Session.accountFor(token))
+        if (cookie.isBlank()) {
+            _auth.value = AuthUi.LoggedOut
+            _authNote.value = "会话无效，请登录"
+            return
         }
+        _auth.value = AuthUi.LoggedIn
+        _authNote.value = "已登录"
     }
 
     // ===== MoonBazaar token =====
@@ -437,30 +429,40 @@ class MainViewModel : ViewModel() {
         val token = beginAccountRequest() ?: return
         _home.value = _home.value.copy(loading = true)
         launchInAccountScope { generation ->
-            val (acct, _) = MoonRepository.accountStatus(token)
-            val (bal, _) = MoonRepository.accountBalance(token)
-            if (!isCurrentScope(generation)) return@launchInAccountScope
-
-            val avail = findVal(bal, "available", "available_gascoin", "balance", "gascoin")
-            val acctData = acct?.optJSONObject("data") ?: acct
-            val banned = acctData?.optBoolean("is_banned", false) == true
-            val acctInfo = AccountInfo(
-                uid = acctData?.opt("uid")?.toString() ?: "",
-                username = acctData?.optString("username") ?: "",
-                emailMasked = acctData?.optString("email_masked") ?: "",
-                emailVerified = acctData?.optBoolean("email_verified", true) ?: true,
-                status = acctData?.optString("status") ?: "",
-                registeredAt = acctData?.optString("registered_at") ?: "",
-                isBanned = banned,
-                banReason = acctData?.optString("ban_reason")?.ifEmpty { "" }
-                    ?: (if (banned) "账号已被封禁" else "")
-            )
-            _ban.value = BanState(banned = banned, reason = acctInfo.banReason)
-            _home.value = HomeUi(loading = false, gc = MoonRepository.gcInteger(avail), account = acctInfo)
-            // 回填账号信息（uid / username）到**发起该请求的账号**，而不是当前账号
-            if (acctInfo.uid.isNotBlank()) {
-                Session.identify(token, acctInfo.uid, acctInfo.username)
+            // 官网只读：账户页 HTML（资料）+ 提现页 HTML（余额）+ 问卷接口（质量分/地区）
+            SiteRefresh.refreshIfStale()
+            var acct = Session.accountFor(token)
+            var r = SiteApi.home(siteCookieOf(acct))
+            if (r.first == null) {
+                SiteRefresh.refresh(minGapMs = 0L)
+                acct = Session.accountFor(token)
+                r = SiteApi.home(siteCookieOf(acct))
             }
+            if (!isCurrentScope(generation)) return@launchInAccountScope
+            val h = r.first
+            if (h == null) {
+                _home.value = HomeUi(loading = false, gc = "—")
+                _authNote.value = r.second.ifEmpty { "无法读取官网数据" }
+                return@launchInAccountScope
+            }
+            val info = AccountInfo(
+                uid = h.uid,
+                username = h.username,
+                emailMasked = h.emailMasked,
+                emailVerified = h.emailVerified,
+                status = "active",
+                registeredAt = h.registeredAt
+            )
+            _ban.value = BanState()
+            _home.value = HomeUi(
+                loading = false,
+                // 主页只显示整数 GC（舍弃小数），与网页端「可用余额」一致
+                gc = h.balanceGc.substringBefore('.').ifEmpty { "0" },
+                account = info,
+                qualityScore = h.qualityScore
+            )
+            _authNote.value = "已登录"
+            if (info.uid.isNotBlank()) Session.identify(token, info.uid, info.username)
         }
     }
 
@@ -475,10 +477,6 @@ class MainViewModel : ViewModel() {
      */
     fun loadTransactions(offset: Int = 0) {
         val token = beginAccountRequest() ?: return
-        if (_ban.value.banned) {
-            _tx.value = TxUi(message = _ban.value.reason.ifEmpty { "账号已封禁，无法查看" })
-            return
-        }
         val cur = _tx.value
         if (offset > 0 && (cur.loading || !cur.hasMore)) return
         _tx.value = cur.copy(
@@ -486,49 +484,46 @@ class MainViewModel : ViewModel() {
             message = if (offset == 0) "正在获取记录总数…" else cur.message
         )
         launchInAccountScope { generation ->
+            SiteRefresh.refreshIfStale()
+            var acct = Session.accountFor(token)
             // ① 探测请求：拿总数
             var total = cur.total
             if (offset == 0) {
-                val (probe, probeErr) = MoonRepository.transactions(limit = 1, offset = 0, token = token)
+                val (probe, probeErr) = SiteApi.transactions(siteCookieOf(acct), limit = 1, offset = 0)
                 if (!isCurrentScope(generation)) return@launchInAccountScope
-                val pd = probe?.optJSONObject("data") ?: probe
-                if (pd == null) {
-                    _tx.value = TxUi(
-                        loading = false,
-                        message = probeErr.ifEmpty { "无法获取交易记录" }
-                    )
+                if (probe == null) {
+                    _tx.value = TxUi(loading = false, message = probeErr.ifEmpty { "无法获取交易记录" })
                     return@launchInAccountScope
                 }
-                total = pd.optInt("total", 0)
+                total = probe.total
                 if (total <= 0) {
-                    _tx.value = TxUi(loading = false, total = 0, hasMore = false,
-                        message = "暂无交易记录")
+                    _tx.value = TxUi(loading = false, total = 0, hasMore = false, message = "暂无交易记录")
                     return@launchInAccountScope
                 }
             }
 
             // ② 正式请求：limit = min(total, 上限)；翻页时沿用同一页大小
             val pageSize = if (offset == 0) minOf(total, txCap) else cur.limit
-            val (data, err) = MoonRepository.transactions(limit = pageSize, offset = offset, token = token)
+            var (page, err) = SiteApi.transactions(siteCookieOf(acct), limit = pageSize, offset = offset)
+            if (page == null) {
+                SiteRefresh.refresh(minGapMs = 0L)
+                acct = Session.accountFor(token)
+                val retry = SiteApi.transactions(siteCookieOf(acct), limit = pageSize, offset = offset)
+                page = retry.first
+                err = retry.second
+            }
             if (!isCurrentScope(generation)) return@launchInAccountScope
-            val d = data?.optJSONObject("data") ?: data
-            val records = d?.optJSONArray("records")
-            if (records == null) {
-                _tx.value = cur.copy(loading = false,
-                    message = err.ifEmpty { "暂无交易数据" })
+            if (page == null) {
+                _tx.value = cur.copy(loading = false, message = err.ifEmpty { "暂无交易数据" })
                 return@launchInAccountScope
             }
-            val list = (0 until records.length()).map { i ->
-                val j = records.optJSONObject(i) ?: JSONObject()
-                val amountRaw = j.opt("amount_gc")
-                val amountText = numberText(amountRaw).ifEmpty { "0" }
-                val gain = (amountRaw as? Number)?.toDouble()?.let { it >= 0 } ?: true
+            val list = page.rows.map {
                 TransactionRecord(
-                    createdAt = j.optString("created_at"),
-                    typeName = j.optString("type_name"),
-                    description = j.optString("description"),
-                    amountText = amountText,
-                    isGain = gain
+                    createdAt = it.createdAt,
+                    typeName = it.typeName,
+                    description = it.description,
+                    amountText = it.amount.ifEmpty { "0" },
+                    isGain = it.gain
                 )
             }
             val combined = if (offset == 0) list else cur.records + list
@@ -544,30 +539,17 @@ class MainViewModel : ViewModel() {
     }
 
     // ===== redeem =====
+    /**
+     * 兑换码：Worker API 已弃用，且兑换属于**写接口**，App 不代发请求，
+     * 只提示去官网兑换页完成。
+     */
     fun redeem(code: String) {
-        val b = _ban.value
-        if (b.banned) {
-            _redeem.value = RedemptionUiState(done = true, okHttp = false,
-                error = b.reason.ifEmpty { "账号已封禁，无法兑换" })
-            return
-        }
-        if (code.isBlank()) return
-        val token = beginAccountRequest() ?: return
-        _redeem.value = RedemptionUiState(submitting = true)
-        launchInAccountScope { generation ->
-            val r = MoonRepository.redeemCode(code, token)
-            if (!isCurrentScope(generation)) return@launchInAccountScope
-            val confirmation = r.json?.optJSONObject("data")?.optString("confirmation_url")
-                ?: r.json?.optString("confirmation_url") ?: ""
-            _redeem.value = if (r.okHttp) {
-                RedemptionUiState(done = true, okHttp = true, confirmationUrl = confirmation,
-                    body = r.body,
-                    note = if (confirmation.isBlank()) "受理成功" else "已受理，请打开官方确认页完成兑换")
-            } else {
-                RedemptionUiState(done = true, okHttp = false,
-                    error = r.errorMsg.ifEmpty { "HTTP ${r.http}" }, body = r.body)
-            }
-        }
+        _redeem.value = RedemptionUiState(
+            done = true,
+            okHttp = false,
+            note = "请在官网兑换码页面完成兑换（App 只读取数据，不代发写请求）",
+            body = if (code.isBlank()) "" else "要兑换的码：$code"
+        )
     }
 
     fun resetRedeem() {
@@ -577,71 +559,48 @@ class MainViewModel : ViewModel() {
     // ===== referral =====
     fun loadReferral() {
         val token = beginAccountRequest() ?: return
-        if (_ban.value.banned) {
-            _referral.value = ReferralUiState(
-                message = _ban.value.reason.ifEmpty { "账号已封禁，无法查看" })
-            return
-        }
         _referral.value = _referral.value.copy(loading = true)
         launchInAccountScope { generation ->
-            // 邀请链接（uid_link 必有；custom_link 可能未设置）
-            val (linkData, linkErr) = MoonRepository.referralLink(token)
-            if (!isCurrentScope(generation)) return@launchInAccountScope
-            val ld = linkData?.optJSONObject("data") ?: linkData
-            val uidLink = ld?.optString("uid_link").orEmpty()
-            val customCode = ld?.optString("custom_code").orEmpty()
-            val customLink = ld?.optString("custom_link").orEmpty()
-
-            // 邀请统计 + 明细（先探测总数再按总数拉取）
-            val invites = mutableListOf<InviteeRow>()
-            var totalInvites = 0
-            var commission = ""
-            var listErrMsg = ""
-
-            val (probe, probeErr) = MoonRepository.referrals(limit = 1, offset = 0, token = token)
-            if (!isCurrentScope(generation)) return@launchInAccountScope
-            val pd = probe?.optJSONObject("data") ?: probe
-            if (pd == null) {
-                listErrMsg = probeErr.ifEmpty { "无法获取邀请数据" }
-            } else {
-                totalInvites = pd.optInt("total_invites", 0)
-                commission = numberText(pd.opt("commission_earned_gc"))
-                if (totalInvites > 0) {
-                    val pageSize = minOf(totalInvites, refCap)
-                    val (listData, listErr) = MoonRepository.referrals(limit = pageSize, offset = 0, token = token)
-                    if (!isCurrentScope(generation)) return@launchInAccountScope
-                    val d = listData?.optJSONObject("data") ?: listData
-                    val arr = d?.optJSONArray("invites")
-                    if (arr == null) {
-                        listErrMsg = listErr.ifEmpty { "邀请明细为空" }
-                    } else {
-                        for (i in 0 until arr.length()) {
-                            val j = arr.optJSONObject(i) ?: continue
-                            invites.add(
-                                InviteeRow(
-                                    id = j.optLong("id"),
-                                    username = j.optString("username"),
-                                    createdAt = j.optString("created_at"),
-                                    isBanned = j.optBoolean("is_banned", false),
-                                    totalEarnedGc = numberText(j.opt("total_earned_gc")),
-                                    milestoneAwarded = j.optBoolean("milestone_awarded", false)
-                                )
-                            )
-                        }
-                    }
-                }
+            SiteRefresh.refreshIfStale()
+            var acct = Session.accountFor(token)
+            var r = SiteApi.referral(siteCookieOf(acct))
+            if (r.first == null) {
+                SiteRefresh.refresh(minGapMs = 0L)
+                acct = Session.accountFor(token)
+                r = SiteApi.referral(siteCookieOf(acct))
             }
-            if (listErrMsg.isBlank() && linkErr.isNotBlank()) listErrMsg = linkErr
-
+            if (!isCurrentScope(generation)) return@launchInAccountScope
+            val data = r.first
+            if (data == null) {
+                _referral.value = ReferralUiState(
+                    loading = false,
+                    message = r.second.ifEmpty { "无法获取邀请数据" })
+                return@launchInAccountScope
+            }
+            // 佣金按站点规则「被邀请人收益的 5%」估算；用 BigDecimal 避免浮点尾巴
+            val earned = data.items.fold(java.math.BigDecimal.ZERO) { acc, i ->
+                acc + (i.totalEarned.toBigDecimalOrNull() ?: java.math.BigDecimal.ZERO)
+            }
+            val commission = earned.multiply(java.math.BigDecimal("0.05"))
+                .setScale(2, java.math.RoundingMode.DOWN)
+                .stripTrailingZeros().toPlainString()
             _referral.value = ReferralUiState(
                 loading = false,
-                message = listErrMsg,
-                totalInvites = totalInvites,
+                message = if (data.hasMore) "仅显示前 ${data.items.size} 位邀请人" else "",
+                totalInvites = data.items.size,
                 commissionEarnedGc = commission.ifEmpty { "0" },
-                invites = invites,
-                uidLink = uidLink,
-                customCode = customCode,
-                customLink = customLink
+                invites = data.items.map {
+                    InviteeRow(
+                        id = it.id,
+                        username = it.username,
+                        createdAt = it.createdAt,
+                        totalEarnedGc = it.totalEarned,
+                        progress = it.progress
+                    )
+                },
+                uidLink = data.uidLink,
+                customCode = data.customCode,
+                customLink = data.customLink
             )
         }
     }
@@ -786,84 +745,72 @@ class MainViewModel : ViewModel() {
     // ===== withdraw products =====
     fun loadProducts() {
         val token = beginAccountRequest() ?: return
-        if (_ban.value.banned) {
-            _products.value = emptyList()
-            _withdrawMsg.value = _ban.value.reason.ifEmpty { "账号已封禁，无法提现" }
-            return
-        }
         launchInAccountScope { generation ->
             _withdrawMsg.value = "加载中…"
-            val (data, err) = MoonRepository.products(token)
+            SiteRefresh.refreshIfStale()
+            var acct = Session.accountFor(token)
+            var r = SiteApi.withdrawOverview(siteCookieOf(acct))
+            if (r.first == null) {
+                SiteRefresh.refresh(minGapMs = 0L)
+                acct = Session.accountFor(token)
+                r = SiteApi.withdrawOverview(siteCookieOf(acct))
+            }
             if (!isCurrentScope(generation)) return@launchInAccountScope
-            val d = data?.optJSONObject("data") ?: data
-            val methods = d?.optJSONArray("methods")
-            if (methods == null) {
+            val overview = r.first
+            if (overview == null) {
                 _products.value = emptyList()
-                _withdrawMsg.value = err.ifEmpty { (d?.toString(2)) ?: "无提现产品" }
+                _withdrawMsg.value = r.second.ifEmpty { "无提现产品" }
                 return@launchInAccountScope
             }
             val out = mutableListOf<WithdrawProduct>()
-            for (m in 0 until methods.length()) {
-                val method = methods.optJSONObject(m) ?: continue
-                val methodZh = text(method, "name") // {en,zh}
-                val apiOk = method.optBoolean("api_withdraw_supported", true)
-                val productsArr = method.optJSONArray("products") ?: continue
-                for (p in 0 until productsArr.length()) {
-                    val j = productsArr.optJSONObject(p) ?: continue
-                    val pricing = j.optString("pricing_type", "fixed")
-                    out.add(WithdrawProduct(
-                        id = j.optLong("id"),
-                        methodZh = methodZh,
-                        labelZh = text(j, "label"),
-                        categoryZh = text(j, "category"),
-                        descZh = text(j, "description"),
-                        unitZh = text(j, "unit"),
-                        deliveryFieldZh = text(j, "delivery_field"),
-                        pricingType = pricing,
-                        fixedCostGc = numStr(j, "fixed_cost_gc"),
-                        gcPerUnit = numStr(j, "gc_per_unit"),
-                        minimumAmount = numStr(j, "minimum_amount"),
-                        maximumAmount = numStr(j, "maximum_amount"),
-                        apiOk = apiOk,
-                        rawText = j.toString(2)
-                    ))
+            // 每个分类的商品都是懒加载的，这里逐个读取（全是 GET，不会改变账号数据）
+            for (m in overview.methods) {
+                val (list, _) = SiteApi.withdrawProducts(siteCookieOf(acct), m)
+                list?.forEach { p ->
+                    out.add(
+                        WithdrawProduct(
+                            id = p.id.toLongOrNull() ?: 0L,
+                            methodZh = m.name,
+                            labelZh = p.label,
+                            categoryZh = m.name,
+                            descZh = p.desc,
+                            unitZh = p.unit,
+                            deliveryFieldZh = p.placeholder,
+                            pricingType = p.type,
+                            fixedCostGc = if (p.type == "rate") "" else p.cost,
+                            gcPerUnit = if (p.type == "rate") p.cost else "",
+                            minimumAmount = p.min,
+                            maximumAmount = p.max,
+                            apiOk = p.instantStock > 0 || p.type == "rate",
+                            rawText = buildString {
+                                append(p.label)
+                                if (p.cost.isNotBlank()) append(" · ").append(p.cost)
+                                if (p.unit.isNotBlank()) append(' ').append(p.unit)
+                                if (p.min.isNotBlank()) append(" · 最少 ").append(p.min)
+                                if (p.max.isNotBlank()) append(" · 最多 ").append(p.max)
+                                if (p.desc.isNotBlank()) append(" · ").append(p.desc)
+                            }
+                        )
+                    )
                 }
             }
             _products.value = out
-            _withdrawMsg.value = if (out.isEmpty()) "（暂无可用提现产品）" else "共 ${out.size} 个可提现产品"
+            _withdrawMsg.value = buildString {
+                if (overview.balanceGc.isNotBlank()) append("可用余额 ").append(overview.balanceGc).append(" GC · ")
+                append(if (out.isEmpty()) "（暂无可用提现产品）" else "共 ${out.size} 个提现商品")
+            }
         }
     }
 
+    /**
+     * 提交提现：Worker API 已弃用，而且官网提交属于**写接口**，App 不会自动发送。
+     * 这里只给出提示与官网入口，由用户自己在网页里完成。
+     */
     fun submitWithdrawal(product: WithdrawProduct?, amount: String, delivery: String, note: String) {
-        val b = _ban.value
-        if (product == null || product.id <= 0) {
-            _withdrawMsg.value = "请选择一个提现产品。"
-            return
-        }
-        if (b.banned) {
-            _withdrawMsg.value = "❌ ${b.reason.ifEmpty { "账号已封禁，无法提现" }}"
-            return
-        }
-        if (delivery.isBlank()) {
-            _withdrawMsg.value = "需填写${product.deliveryFieldZh.ifEmpty { "接收信息" }}。"
-            return
-        }
-        if (product.pricingType == "rate" && amount.isBlank()) {
-            _withdrawMsg.value = "该产品按数量/金额计，请填写金额。"
-            return
-        }
-        val token = beginAccountRequest() ?: return
-        // 发送时固定价可不传 amount，rate 必传
-        launchInAccountScope { generation ->
-            _withdrawMsg.value = "提交中…"
-            val r = MoonRepository.submitWithdrawal(
-                product.id,
-                if (product.pricingType == "rate") amount else null,
-                delivery, note.ifBlank { null }, token)
-            if (!isCurrentScope(generation)) return@launchInAccountScope
-            val st = findStr(r.json, "status") ?: "已提交"
-            _withdrawMsg.value = if (r.okHttp) "✅ 已提交，状态 $st\n${r.body}"
-            else "❌ ${r.errorMsg}\n${r.body}"
+        _withdrawMsg.value = if (product == null) {
+            "请先选择提现商品。"
+        } else {
+            "请在官网提现页完成提现（App 只读取数据，不代发提现请求）：${product.labelZh}"
         }
     }
 
@@ -926,7 +873,8 @@ data class InviteeRow(
     val createdAt: String = "",
     val isBanned: Boolean = false,
     val totalEarnedGc: String = "0",
-    val milestoneAwarded: Boolean = false
+    val milestoneAwarded: Boolean = false,
+    val progress: Int = 0
 )
 
 data class ReferralUiState(

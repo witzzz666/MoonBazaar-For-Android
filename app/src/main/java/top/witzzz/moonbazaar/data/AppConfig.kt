@@ -31,8 +31,16 @@ object AppConfig {
     // 官网问卷列表接口（PowerShell/PHP 端点，用 zlex_token + PHPSESSID 鉴权，不经 Worker）
     const val SITE_SURVEYS_URL: String = "$SITE_HOME_URL/get_surveys.php"
 
-    // 官网问卷页（表单 action=launch_zlexq 要 POST 到这里，而不是上面的 JSON 接口）
+    // 官网问卷页（ZlexQ 的 launch_zlexq 表单 action）
     const val SITE_SURVEYS_PAGE: String = "$SITE_HOME_URL/surveys"
+
+    // 官网只读接口（Worker API 已弃用，这几个页面直接读官网）
+    const val SITE_ACCOUNT_URL: String = "$SITE_HOME_URL?account=1"
+    const val SITE_HISTORY_URL: String = "$SITE_HOME_URL/history"
+    const val SITE_HISTORY_API: String = "$SITE_URL/transaction_history.php"
+    const val SITE_REFER_URL: String = "$SITE_HOME_URL/refer"
+    const val SITE_REFER_LIST_API: String = "$SITE_REFER_URL?action=referral_list"
+    const val SITE_WITHDRAW_URL: String = "$SITE_HOME_URL/withdraw"
 
     // Custom-scheme callback resuming the app after OAuth.
     const val CALLBACK_URI: String = "mnb://auth/callback"

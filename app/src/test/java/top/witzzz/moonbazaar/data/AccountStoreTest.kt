@@ -1,4 +1,4 @@
-﻿package top.witzzz.moonbazaar.data
+package top.witzzz.moonbazaar.data
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -14,9 +14,9 @@ class AccountStoreTest {
         username = "demo_user",
         token = "session-token-abc",
         siteToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        mbAccessToken = "mb_at_wMx",
-        mbRefreshToken = "mb_rt_yZ",
-        mbExpiresAt = 1766145600L
+        mbAccessToken = "mb_at_demo",
+        mbRefreshToken = "mb_rt_demo",
+        mbExpiresAt = 1700000000L
     )
 
     @Test

@@ -497,23 +497,25 @@ private fun SurveysScreen(vm: MainViewModel, modifier: Modifier) {
                     modifier = Modifier.height(34.dp)) { Text("刷新") }
             }
 
-            // 质量分
-            Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                Row(
-                    Modifier.fillMaxWidth().padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("质量分", style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.outline)
-                        Text("${s.qualityScore}",
-                            fontSize = 30.sp, fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary)
-                    }
-                    if (s.countryCode.isNotBlank()) {
-                        Text("地区 ${s.countryCode}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.outline)
+            // 质量分（官网接口不再返回时 display 为未知，直接不占位）
+            if (s.qualityScore > 0 || s.countryCode.isNotBlank()) {
+                Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("质量分", style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.outline)
+                            Text(if (s.qualityScore > 0) "${s.qualityScore}" else "—",
+                                fontSize = 30.sp, fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary)
+                        }
+                        if (s.countryCode.isNotBlank()) {
+                            Text("地区 ${s.countryCode}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.outline)
+                        }
                     }
                 }
             }
@@ -1108,7 +1110,7 @@ private fun Tag(text: String) {
 // cost line for product card
 private fun costLine(p: WithdrawProduct): String {
     return when (p.pricingType) {
-        "rate" -> p.gcPerUnit.ifEmpty { "按量计价" } + "/单位"
+        "rate" -> p.gcPerUnit.ifEmpty { "按量计价" } + " GC/单位"
         else -> "${p.fixedCostGc.ifEmpty { "?" }} GC"
     }
 }
