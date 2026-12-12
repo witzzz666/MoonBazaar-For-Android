@@ -96,19 +96,19 @@ class MainActivity : ComponentActivity() {
                 // 把顶栏盖住，直到页面加载完成才恢复。改成互斥渲染后，顶栏第一帧就在。
                 if (showLogin) {
                     WebLoginScreen(
-                        startUrl = AppConfig.BASE_URL.trimEnd('/') + "/auth/login",
-                        onToken = { token ->
-                            // 新登录：加入账号列表并设为当前，再拉取数据
+                        startUrl = AppConfig.SITE_LOGIN_URL,
+                        onLoggedIn = { cookies ->
+                            // 官网登录成功：把整串 Cookie 存成账号，直接进入主界面
                             showLogin = false
                             loginRequested = false
-                            Session.addAndSelect(token)
-                            // 登录刚完成时站点 Cookie 往往还没下发：立刻用隐藏 WebView 访问一次 /home，
-                            // 把 SSO 登录态换成 zlex_token/PHPSESSID 并写进账号存档。
-                            lifecycleScope.launch { SiteRefresh.refresh(minGapMs = 0L) }
-                            // 登录流程里站点可能已经下发官网 Cookie，顺手保存（没有则忽略）
-                            SiteCookie.sync()
-                            viewModel.refreshAuthState()
-                            viewModel.reloadAll()
+                            val acct = Session.addSiteAccount(cookies)
+                            if (acct == null) {
+                                viewModel.refreshAuthState()
+                            } else {
+                                Session.selectByKey(acct.key)
+                                viewModel.refreshAuthState()
+                                viewModel.reloadAll()
+                            }
                         },
                         onClose = {
                             showLogin = false
