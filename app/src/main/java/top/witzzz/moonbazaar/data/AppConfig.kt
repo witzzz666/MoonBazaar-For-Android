@@ -24,9 +24,13 @@ object AppConfig {
     // Host without scheme, used to detect /auth/done page inside the login WebView.
     const val BASE_HOST: String = "mnb.witzzz.top"
 
-    // 官网（App 内 WebView 打开，和登录流程共用 Cookie）
+    // 官网（App 内 WebView 打开，登录与数据页共用同一套 Cookie）
     const val SITE_URL: String = "https://moonbazaar.xyz"
+    const val SITE_HOST: String = "moonbazaar.xyz"
     const val SITE_HOME_URL: String = "$SITE_URL/home"
+
+    // 官网登录页；登录成功后站点会跳到 /home，届时抓 Cookie 并关闭 WebView
+    const val SITE_LOGIN_URL: String = "$SITE_URL/login"
 
     // 官网问卷列表接口（PowerShell/PHP 端点，用 zlex_token + PHPSESSID 鉴权，不经 Worker）
     const val SITE_SURVEYS_URL: String = "$SITE_HOME_URL/get_surveys.php"
@@ -75,9 +79,17 @@ data class Account(
     val mbRefreshToken: String = "",
     val mbExpiresAt: Long = 0L
 ) {
-    /** 稳定主键：优先 UID；登录早期还没拿到 UID 时用 token 前缀。 */
+    /**
+     * 稳定主键：优先 UID；官网 Cookie 登录还没拿到 UID 时用 zlex_token 前缀，
+     * 有些账号没有 zlex_token，就退回整串 Cookie 的哈希；最后退回 token 前缀。
+     */
     val key: String
-        get() = if (uid.isNotBlank()) "uid:$uid" else "tok:${token.take(12)}"
+        get() = when {
+            uid.isNotBlank() -> "uid:$uid"
+            siteToken.isNotBlank() -> "site:${siteToken.take(12)}"
+            cookies.isNotBlank() -> "cookie:${Integer.toHexString(cookies.hashCode())}"
+            else -> "tok:${token.take(12)}"
+        }
 
     val displayName: String
         get() = when {
@@ -238,27 +250,32 @@ object Session {
      * 若仍写到当前账号上就会把 A 的 UID 写到 B 名下。
      * 仅当被回填的账号正好是当前账号时，才同步 currentKey / token。
      */
-    fun identify(token: String, uid: String, username: String) {
-        val t = token.trim()
+    fun identify(token: String?, uid: String, username: String) {
+        val t = token?.trim().orEmpty()
         val u = uid.trim()
-        if (t.isBlank() || u.isBlank()) return
+        if (u.isBlank()) return
         val p = prefs ?: return
 
         val list = _accounts.value.toMutableList()
-        val idx = list.indexOfFirst { it.token == t }
+        // 官网 Cookie 登录的账号没有 Worker token：此时按「当前账号」定位。
+        val idx = if (t.isNotBlank()) list.indexOfFirst { it.token == t }
+        else list.indexOfFirst { it.key == _currentKey.value }
         if (idx < 0) return   // 该账号已被移除（例如中途登出），不再回填
 
         val curBefore = _currentKey.value
         val targetKeyBefore = list[idx].key
-        val dupIdx = list.indexOfFirst { it.uid == u && it.token != t }
+        val dupIdx = list.indexOfFirst { it.uid == u && it.key != targetKeyBefore }
         val dupKeyBefore = if (dupIdx >= 0) list[dupIdx].key else null
 
         val newKey: String
         if (dupIdx >= 0) {
-            // 同一账号重复登录：合并到已有条目，使用最新的 token
+            // 同一账号重复登录：合并到已有条目，用最新的 token 与整串 Cookie
             val merged = list[dupIdx].copy(
-                token = t,
-                username = username.ifBlank { list[dupIdx].username }
+                token = t.ifBlank { list[dupIdx].token },
+                username = username.ifBlank { list[dupIdx].username },
+                cookies = list[idx].cookies.ifBlank { list[dupIdx].cookies },
+                siteToken = list[idx].siteToken.ifBlank { list[dupIdx].siteToken },
+                siteSession = list[idx].siteSession.ifBlank { list[dupIdx].siteSession }
             )
             list[dupIdx] = merged
             list.removeAt(idx)
@@ -281,6 +298,54 @@ object Session {
         _currentKey.value = curAfter
         _token.value = list.firstOrNull { it.key == curAfter }?.token
     }
+
+    /**
+     * 官网 WebView 登录成功后调用：用**整串 Cookie** 新建/更新一个账号并设为当前账号。
+     *
+     * 只认「站点下发的全部 Cookie」，不假定里面一定有 `zlex_token`（有的账号只有别的名字）。
+     * `zlex_token` / `PHPSESSID` 只是顺手拆出来一份，方便展示与旧逻辑使用。
+     * 账号主键在拿到 UID 前是 `cookie:` / `site:` 前缀，[identify] 回填 UID 后会并入 `uid:` 主键。
+     *
+     * @return 写入后的账号；Cookie 串为空或连一个 `k=v` 都没有时返回 null。
+     */
+    fun addSiteAccount(cookies: String): Account? {
+        val c = cookies.trim()
+        if (c.isBlank() || !c.contains('=')) return null
+        val siteToken = cookieValue(c, "zlex_token")
+        val siteSession = cookieValue(c, "PHPSESSID")
+        val p = prefs ?: return null
+
+        val list = _accounts.value.toMutableList()
+        // 同一账号判定：有 zlex_token 时按它；没有就退化成「整串 Cookie 完全一致」。
+        val idx = list.indexOfFirst {
+            (siteToken.isNotBlank() && it.siteToken == siteToken) ||
+                (siteToken.isBlank() && it.cookies == c)
+        }
+        val acct = if (idx >= 0) {
+            list[idx].copy(
+                cookies = c,
+                siteToken = siteToken.ifBlank { list[idx].siteToken },
+                siteSession = siteSession.ifBlank { list[idx].siteSession }
+            ).also { list[idx] = it }
+        } else {
+            Account(cookies = c, siteToken = siteToken, siteSession = siteSession)
+                .also { list.add(it) }
+        }
+        persist(p, list, acct.key)
+        _accounts.value = list
+        _currentKey.value = acct.key
+        _token.value = acct.token
+        Log.i("Account", "site login ${acct.key} cookies=${c.length}")
+        return acct
+    }
+
+    /** 从 `a=b; c=d` 形式的 Cookie 串里取某个名字的值。 */
+    internal fun cookieValue(cookies: String, name: String): String =
+        cookies.split(';')
+            .firstOrNull { it.trim().startsWith("$name=") }
+            ?.substringAfter('=')
+            ?.trim()
+            .orEmpty()
 
     /** 切换当前账号。 */
     fun selectByKey(key: String) {
@@ -347,12 +412,13 @@ object Session {
         cookies: String = ""
     ) {
         val v = siteToken.trim()
-        if (v.isBlank()) return
         val s = siteSession.trim()
         val c = cookies.trim()
+        // 有的账号没有 zlex_token，只要拿到整串 Cookie 也要能存下来。
+        if (v.isBlank() && c.isBlank() && s.isBlank()) return
         updateAccount(sessionToken) {
             it.copy(
-                siteToken = v,
+                siteToken = v.ifBlank { it.siteToken },
                 siteSession = s.ifBlank { it.siteSession },
                 cookies = c.ifBlank { it.cookies }
             )
@@ -381,11 +447,18 @@ object Session {
         }
     }
     /** 按 session token 定位账号并改写它；当前账号与 token 流保持不变。 */
+    /**
+     * 改写指定账号（按 session token 定位；token 为空时改用「当前账号」）。
+     *
+     * 官网 Cookie 登录的账号没有 Worker token，所以必须有这个兜底，
+     * 否则登录后拿到的 UID / 刷新后的 Cookie 都写不进去。
+     */
     private fun updateAccount(sessionToken: String?, transform: (Account) -> Account) {
         val p = prefs ?: return
-        val t = sessionToken ?: _token.value ?: return
+        val t = sessionToken?.trim().orEmpty().ifBlank { _token.value.orEmpty().trim() }
         val list = _accounts.value.toMutableList()
-        val idx = list.indexOfFirst { it.token == t }
+        val idx = if (t.isNotBlank()) list.indexOfFirst { it.token == t }
+        else list.indexOfFirst { it.key == _currentKey.value }
         if (idx < 0) return
         val untouched = list[idx]
         val updated = transform(untouched)
@@ -420,13 +493,17 @@ object Session {
             (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 val token = o.optString("token")
-                if (token.isBlank()) null
+                val siteToken = o.optString("site_token")
+                val cookies = o.optString("cookies")
+                // 官网 Cookie 登录的账号没有 Worker token（token 为空），
+                // 只要还留着整串 Cookie（不要求有 zlex_token）就必须保留，否则重启就丢登录态。
+                if (token.isBlank() && siteToken.isBlank() && cookies.isBlank()) null
                 else Account(
                     uid = o.optString("uid"),
                     username = o.optString("username"),
                     token = token,
-                    cookies = o.optString("cookies"),
-                    siteToken = o.optString("site_token"),
+                    cookies = cookies,
+                    siteToken = siteToken,
                     siteSession = o.optString("site_session"),
                     mbAccessToken = o.optString("mb_access_token"),
                     mbRefreshToken = o.optString("mb_refresh_token"),
