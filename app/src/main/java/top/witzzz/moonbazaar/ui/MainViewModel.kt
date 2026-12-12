@@ -44,7 +44,7 @@ data class HomeUi(
     val qualityScore: Int = 0
 )
 
-data class BanState(val banned: Boolean = false, val reason: String = "")
+data class BanState(val banned: Boolean = false, val reason: String = "", val date: String = "")
 
 // 交易流水一条（金额保留原始小数，不做取整）
 data class TransactionRecord(
@@ -206,12 +206,21 @@ class MainViewModel : ViewModel() {
     /** 当前作用域对应的账号令牌，用于发现「账号在别处被改掉」的情况。 */
     private var scopeToken: String? = null
 
+    /**
+     * 当前作用域对应的账号主键。
+     *
+     * 官网 Cookie 登录的账号没有 Worker token（[scopeToken] 恒为 null），
+     * 只比 token 会漏掉「两个 Cookie 账号互相切换」的情况，所以还要比主键。
+     */
+    private var scopeKey: String? = null
+
     /** 使当前账号作用域失效：取消在途请求，并让它们的响应无法再写入界面。 */
     private fun invalidateAccountScope() {
         accountJobs.forEach { it.cancel() }
         accountJobs.clear()
         accountGeneration++
         scopeToken = currentToken()
+        scopeKey = Session.currentKey.value
     }
 
     private fun isCurrentScope(generation: Long): Boolean = generation == accountGeneration
@@ -228,9 +237,12 @@ class MainViewModel : ViewModel() {
      */
     private fun beginAccountRequest(): String? {
         val token = currentToken()
-        if (token != scopeToken) invalidateAccountScope()
+        if (token != scopeToken || Session.currentKey.value != scopeKey) invalidateAccountScope()
         return token
     }
+
+    /** 当前是否有账号（官网 Cookie 登录的账号没有 token，但同样算已登录）。 */
+    private fun hasAccount(): Boolean = Session.currentKey.value != null
 
     /**
      * 账号已变更后的统一收尾：作废旧作用域、清空界面，并按当前是否仍有账号决定重新拉取还是置为登出。
@@ -426,7 +438,8 @@ class MainViewModel : ViewModel() {
 
     // ===== 首页 =====
     fun loadHome() {
-        val token = beginAccountRequest() ?: return
+        val token = beginAccountRequest()
+        if (!hasAccount()) return
         _home.value = _home.value.copy(loading = true)
         launchInAccountScope { generation ->
             // 官网只读：账户页 HTML（资料）+ 提现页 HTML（余额）+ 问卷接口（质量分/地区）
@@ -450,9 +463,23 @@ class MainViewModel : ViewModel() {
                 username = h.username,
                 emailMasked = h.emailMasked,
                 emailVerified = h.emailVerified,
-                status = "active",
+                status = if (h.banned) "已封禁" else "active",
                 registeredAt = h.registeredAt
             )
+            if (h.banned) {
+                // 封号：站点把 /home 渲染成封禁通知，其它只读接口对封禁号也没有意义，直接停下。
+                if (info.uid.isNotBlank()) Session.identify(token, info.uid, info.username)
+                _ban.value = BanState(banned = true, reason = h.banReason, date = h.banDate)
+                _home.value = HomeUi(loading = false, gc = "—", account = info)
+                _tx.value = TxUi()
+                _referral.value = ReferralUiState()
+                _products.value = emptyList()
+                _surveys.value = SurveysUiState(
+                    message = "账号已封禁" + if (h.banReason.isBlank()) "" else "：${h.banReason}"
+                )
+                _authNote.value = "账号已被封禁"
+                return@launchInAccountScope
+            }
             _ban.value = BanState()
             _home.value = HomeUi(
                 loading = false,
@@ -476,7 +503,9 @@ class MainViewModel : ViewModel() {
      *               再用 limit=min(total, txCap) 拉取记录。
      */
     fun loadTransactions(offset: Int = 0) {
-        val token = beginAccountRequest() ?: return
+        val token = beginAccountRequest()
+        if (!hasAccount()) return
+        if (_ban.value.banned) return
         val cur = _tx.value
         if (offset > 0 && (cur.loading || !cur.hasMore)) return
         _tx.value = cur.copy(
@@ -558,7 +587,9 @@ class MainViewModel : ViewModel() {
 
     // ===== referral =====
     fun loadReferral() {
-        val token = beginAccountRequest() ?: return
+        val token = beginAccountRequest()
+        if (!hasAccount()) return
+        if (_ban.value.banned) return
         _referral.value = _referral.value.copy(loading = true)
         launchInAccountScope { generation ->
             SiteRefresh.refreshIfStale()
@@ -619,20 +650,25 @@ class MainViewModel : ViewModel() {
     }
 
     /**
-     * 取某账号的官网 Cookie 串：优先用保存的完整 Cookie，
-     * 老账号没有完整串时退回 `zlex_token` + `PHPSESSID`。
+     * 取某账号的官网 Cookie 串：优先用保存的完整 Cookie（不假定里面有 zlex_token），
+     * 老账号没有完整串时退回 `zlex_token` / `PHPSESSID` 能拼出的部分。
      */
     private fun siteCookieOf(acct: Account?): String {
         val raw = acct?.cookies.orEmpty()
         if (raw.isNotBlank()) return raw
         val t = acct?.siteToken.orEmpty()
-        if (t.isBlank()) return ""
         val s = acct?.siteSession.orEmpty()
-        return if (s.isBlank()) "zlex_token=$t" else "zlex_token=$t; PHPSESSID=$s"
+        return when {
+            t.isNotBlank() && s.isNotBlank() -> "zlex_token=$t; PHPSESSID=$s"
+            t.isNotBlank() -> "zlex_token=$t"
+            s.isNotBlank() -> "PHPSESSID=$s"
+            else -> ""
+        }
     }
 
     fun loadSurveys() {
-        val token = beginAccountRequest() ?: return
+        val token = beginAccountRequest()
+        if (!hasAccount()) return
         if (_ban.value.banned) {
             _surveys.value = SurveysUiState(
                 message = _ban.value.reason.ifEmpty { "账号已封禁，无法查看问卷" })
@@ -744,7 +780,9 @@ class MainViewModel : ViewModel() {
 
     // ===== withdraw products =====
     fun loadProducts() {
-        val token = beginAccountRequest() ?: return
+        val token = beginAccountRequest()
+        if (!hasAccount()) return
+        if (_ban.value.banned) return
         launchInAccountScope { generation ->
             _withdrawMsg.value = "加载中…"
             SiteRefresh.refreshIfStale()
