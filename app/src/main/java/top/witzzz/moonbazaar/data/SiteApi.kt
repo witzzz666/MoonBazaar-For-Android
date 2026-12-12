@@ -36,7 +36,11 @@ object SiteApi {
         val registeredAt: String = "",
         val balanceGc: String = "",
         val qualityScore: Int = 0,
-        val countryCode: String = ""
+        val countryCode: String = "",
+        // 封号页（站点直接把 /home 渲染成封禁通知）带出来的字段
+        val banned: Boolean = false,
+        val banReason: String = "",
+        val banDate: String = ""
     )
 
     data class TxRow(
@@ -120,6 +124,12 @@ object SiteApi {
         if (cookies.isBlank()) return Pair(null, "官网登录态已失效，请重新登录后再试")
         val (accHtml, accErr) = get(AppConfig.SITE_ACCOUNT_URL, cookies, json = false)
         if (accHtml == null) return Pair(null, accErr)
+
+        // 被封禁的账号：站点的 /home 直接渲染封禁通知页（没有账户资料），必须在解析资料前识别。
+        parseBan(accHtml)?.let {
+            Log.i("SiteApi", "home banned uid=${it.uid} reason=${it.banReason}")
+            return Pair(it, "")
+        }
 
         var home = parseAccount(accHtml)
         val (wdHtml, _) = get(AppConfig.SITE_WITHDRAW_URL, cookies, json = false)
@@ -282,6 +292,27 @@ object SiteApi {
     }
 
     // ===== 纯解析（单元测试覆盖） =====
+
+    /** 官网首页的封禁页（`<div class="ban-container">`），不是封禁页则返回 null。 */
+    internal fun parseBan(html: String): SiteHome? {
+        if (!html.contains("ban-container") && !html.contains("has been suspended")) return null
+        fun field(label: String): String {
+            val m = Regex(
+                "<div class=\"label\">\\s*" + Regex.escape(label) + "\\s*</div>\\s*<div class=\"value\">(.*?)</div>",
+                RegexOption.DOT_MATCHES_ALL
+            ).find(html) ?: return ""
+            return stripTags(m.groupValues[1]).trim()
+        }
+        val reason = Regex("<div class=\"reason-text\">(.*?)</div>", RegexOption.DOT_MATCHES_ALL)
+            .find(html)?.let { stripTags(it.groupValues[1]).trim() }.orEmpty()
+        return SiteHome(
+            uid = field("UID"),
+            username = field("Username"),
+            banned = true,
+            banReason = reason,
+            banDate = field("Ban Date (GMT+0)")
+        )
+    }
 
     /** 账户页：`<div class="kv"><b>UID</b><span>…</span></div>` 这类结构。 */
     internal fun parseAccount(html: String): SiteHome {
