@@ -148,4 +148,55 @@ class SiteApiParseTest {
         assertEquals("1234.5678", SiteApi.numberText("1234.5678"))
         assertEquals("0", SiteApi.numberText("0.0000"))
     }
+
+    @Test
+    fun parsesBanPage() {
+        val html = """
+            <div class="ban-container">
+              <div class="ban-header"><h1>MoonBazaar</h1>
+                <p>Your account has been suspended</p></div>
+              <div class="ban-body">
+                <div class="ban-info">
+                  <div class="label">UID</div>
+                  <div class="value">10001</div>
+                  <div class="label">Username</div>
+                  <div class="value">demo_user</div>
+                  <div class="label">Ban Date (GMT+0)</div>
+                  <div class="value">2024-01-02 03:04:05</div>
+                </div>
+                <div class="reason-box">
+                  <div class="reason-label">Ban Reason</div>
+                  <div class="reason-text">67</div>
+                </div>
+              </div>
+            </div>
+        """.trimIndent()
+        val ban = SiteApi.parseBan(html)!!
+        assertTrue(ban.banned)
+        assertEquals("10001", ban.uid)
+        assertEquals("demo_user", ban.username)
+        assertEquals("67", ban.banReason)
+        assertEquals("2024-01-02 03:04:05", ban.banDate)
+    }
+
+    @Test
+    fun normalHomePageIsNotBan() {
+        val html = """
+            <section class="card">
+              <div class="kv"><b>UID</b><span>10001</span></div>
+              <div class="kv"><b>Username</b><span>demo_user</span></div>
+            </section>
+        """.trimIndent()
+        assertEquals(null, SiteApi.parseBan(html))
+        assertEquals(null, SiteApi.parseBan(""))
+    }
+
+    @Test
+    fun banPageWithoutReasonStillDetected() {
+        val html = "<div class=\"ban-container\"><p>Your account has been suspended</p></div>"
+        val ban = SiteApi.parseBan(html)!!
+        assertTrue(ban.banned)
+        assertEquals("", ban.banReason)
+        assertEquals("", ban.uid)
+    }
 }
