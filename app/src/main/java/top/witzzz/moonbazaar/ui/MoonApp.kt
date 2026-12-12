@@ -121,9 +121,6 @@ fun MoonApp(
     // 所有会把状态推到「已登录」的入口（登录、切换账号、登出、移除账号、初始化）
     // 都已经显式调用过 reloadAll()，再监听一次会导致每次切号都重复发一轮请求，
     // 反而放大旧响应与新账号交错的窗口。账号切换的时序由 ViewModel 的账号作用域统一保证。
-    LaunchedEffect(ban.banned) {
-        if (ban.banned) vm.loadHome()
-    }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -294,6 +291,7 @@ private fun HomeScreen(
     val auth by vm.auth.collectAsState()
     val authNote by vm.authNote.collectAsState()
     val home by vm.home.collectAsState()
+    val ban by vm.ban.collectAsState()
     val loggedIn = auth is AuthUi.LoggedIn
 
     Column(
@@ -301,6 +299,7 @@ private fun HomeScreen(
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
     ) {
+        if (ban.banned) BanBanner(ban.reason, ban.date)
         // hero gc
         val grad = Brush.linearGradient(listOf(
             MaterialTheme.colorScheme.primary,
@@ -1135,12 +1134,43 @@ private fun BannedScreen(reason: String, modifier: Modifier, feature: String) {
                 Text("$feature 已停用", fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onErrorContainer)
                 Spacer(Modifier.height(8.dp))
-                Text(reason.ifEmpty { "账号已被封禁，无法进行该操作。" },
+                Text("封禁原因：" + reason.ifEmpty { "账号已被封禁，无法进行该操作。" },
                     color = MaterialTheme.colorScheme.onErrorContainer)
                 Spacer(Modifier.height(8.dp))
                 Text("如需详情请联系 MoonBazaar 处理。", style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.outline)
             }
+        }
+    }
+}
+
+/** 首页顶部的封禁提示（站点封禁页给出的原因原样展示）。 */
+@Composable
+private fun BanBanner(reason: String, date: String) {
+    Card(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Text("账号已封禁", fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onErrorContainer)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "封禁原因：${reason.ifBlank { "站点未提供" }}",
+                color = MaterialTheme.colorScheme.onErrorContainer
+            )
+            if (date.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text("封禁时间（GMT+0）：$date",
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    style = MaterialTheme.typography.bodySmall)
+            }
+            Spacer(Modifier.height(6.dp))
+            Text("问卷、兑换、邀请、提现均不可用，如需申诉请联系 MoonBazaar。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.outline)
         }
     }
 }
