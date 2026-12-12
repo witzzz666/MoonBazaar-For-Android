@@ -30,20 +30,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.viewinterop.AndroidView
 import top.witzzz.moonbazaar.data.AppConfig
+import top.witzzz.moonbazaar.data.SiteLogin
 
-// ---- In-app WebView OAuth ----
-// The Worker finishes auth on an HTML page: /auth/done?auth=ok&uid=..&session_token=..
-// A system browser cannot jump back, so we keep the flow inside a WebView and the
-// moment the page lands on /auth/done we capture the token and close.
+// ---- In-app WebView 官网登录 ----
+// 打开官网登录页；用户登录成功后站点会跳到 /home，此时抓下**全部** Cookie
+// （zlex_token / PHPSESSID 以及站点以后可能加的其它 Cookie）并立即关闭 WebView。
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun WebLoginScreen(
     startUrl: String,
-    onToken: (String) -> Unit,
+    onLoggedIn: (String) -> Unit,
     onClose: () -> Unit
 ) {
     var loading by remember { mutableStateOf(true) }
-    var captured by remember { mutableStateOf(false) }  // block after we got the token
+    var captured by remember { mutableStateOf(false) }
+    var sawLogin by remember { mutableStateOf(false) }
     var shownUrl by remember { mutableStateOf(startUrl) }
     var webRef by remember { mutableStateOf<WebView?>(null) }
     // WebView 的创建（清 Cookie / 清缓存 / loadUrl）都在主线程同步执行，耗时可达数百毫秒。
@@ -117,18 +118,21 @@ fun WebLoginScreen(
                             view: WebView?, request: WebResourceRequest?
                         ): Boolean {
                             val u = request?.url?.toString() ?: return false
-                            return tryFinish(u, view)
+                            // 不拦截跳转，只在已经拿到登录 Cookie 时提前收工
+                            if (finishIfLoggedIn(u, view)) return true
+                            return false
                         }
 
                         @Deprecated("Deprecated in Java")
                         override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-                            return tryFinish(url ?: return false, view)
+                            if (finishIfLoggedIn(url ?: return false, view)) return true
+                            return false
                         }
 
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                             if (url != null) {
                                 shownUrl = url
-                                tryFinish(url, view)
+                                finishIfLoggedIn(url, view)
                             }
                             loading = true
                         }
@@ -136,37 +140,53 @@ fun WebLoginScreen(
                         // 页面已画出第一帧内容：此时再显示 WebView，避免白屏闪一下。
                         override fun onPageCommitVisible(view: WebView?, url: String?) {
                             if (view != null) view.visibility = View.VISIBLE
+                            if (url != null) finishIfLoggedIn(url, view)
                         }
 
                         override fun onPageFinished(view: WebView?, url: String?) {
                             if (url != null) shownUrl = url
                             loading = false
                             view?.visibility = View.VISIBLE
+                            if (url != null) finishIfLoggedIn(url, view)
                         }
 
-                        // returns true means we handled (stop) the load
-                        private fun tryFinish(url: String, view: WebView?): Boolean {
-                            val u = Uri.parse(url)
-                            if (u.scheme?.equals("https", true) == true &&
-                                u.host?.equals(AppConfig.BASE_HOST, true) == true &&
-                                u.path.orEmpty().startsWith("/auth/done")
-                            ) {
-                                if (!captured) {
-                                    captured = true
-                                    val token = u.getQueryParameter("session_token")
-                                    if (!token.isNullOrBlank()) {
-                                        onToken(token)
-                                    } else {
-                                        onClose()   // reached done but no token
-                                    }
-                                    if (view != null) {
-                                        view.stopLoading()
-                                        (view.parent as? ViewGroup)?.removeView(view)
-                                    }
-                                }
-                                return true
+                        // 单页应用（pushState）不会触发 onPageFinished，这里补一次判定
+                        override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                            if (url != null) {
+                                shownUrl = url
+                                finishIfLoggedIn(url, view)
                             }
-                            return false
+                        }
+
+                        /**
+                         * 落到官网 /home 且已有登录 Cookie 时：读取该站点的**全部** Cookie，
+                         * 回调给调用方保存，然后停止加载并移除 WebView。
+                         *
+                         * @return true 表示已经处理并终止本次导航。
+                         */
+                        private fun finishIfLoggedIn(url: String, view: WebView?): Boolean {
+                            if (captured) return false
+                            if (SiteLogin.isLoginPage(url)) sawLogin = true
+                            val cookies = runCatching {
+                                CookieManager.getInstance().getCookie(AppConfig.SITE_URL).orEmpty()
+                            }.getOrDefault("")
+                            // 主判定：按约定登录成功会回到 /home
+                            val byHome = SiteLogin.isHomeUrl(url)
+                            // 兜底：先见过登录页，之后又跳到了站内其它页面，且站点确实发过 Cookie
+                            val byCookie = sawLogin &&
+                                SiteLogin.isSiteUrl(url) &&
+                                !SiteLogin.isAuthPage(url) &&
+                                SiteLogin.hasLoginCookie(cookies)
+                            if (!byHome && !byCookie) return false
+                            if (!SiteLogin.hasLoginCookie(cookies)) return false
+                            captured = true
+                            runCatching { CookieManager.getInstance().flush() }
+                            onLoggedIn(cookies)
+                            if (view != null) {
+                                view.stopLoading()
+                                (view.parent as? ViewGroup)?.removeView(view)
+                            }
+                            return true
                         }
                     }
                     loadUrl(startUrl)
