@@ -206,19 +206,15 @@ object SiteRefresh {
                 SiteCookie.sync()
             }
             Log.i(TAG, "http refresh code=$code setCookies=${sets.size}")
-            return@withContext withContext(Dispatchers.Main) { SiteCookie.read() != null }
+            return@withContext withContext(Dispatchers.Main) {
+                SiteLogin.hasLoginCookie(SiteCookie.raw())
+            }
         } catch (e: Exception) {
             Log.w(TAG, "http refresh failed: ${e.message}")
             return@withContext false
         }
     }
 
-    /** WebView Cookie 优先，其次用账号存档里的凭证。 */
-    private fun currentCookie(): String {
-        SiteCookie.raw()?.let { if (it.isNotBlank()) return it }
-        val t = Session.currentSiteToken.orEmpty()
-        if (t.isBlank()) return ""
-        val s = Session.currentSiteSession.orEmpty()
-        return if (s.isBlank()) "zlex_token=$t" else "zlex_token=$t; PHPSESSID=$s"
-    }
+    /** WebView Cookie 优先，其次用账号存档里的整串 Cookie（不假定 Cookie 名字）。 */
+    private fun currentCookie(): String = SiteCookie.raw().orEmpty()
 }
