@@ -40,9 +40,23 @@ class AccountStoreTest {
     }
 
     @Test
-    fun `没有 token 的条目被丢弃`() {
+    fun `没有 token 也没有官网 Cookie 的条目被丢弃`() {
         val raw = """[{"uid":"1","token":"a"},{"uid":"2","token":""}]"""
         assertEquals(1, Session.decodeAccounts(raw).size)
+    }
+
+    @Test
+    fun `官网 Cookie 登录的账号没有 token 也要保留`() {
+        val raw = """[{"uid":"10001","token":"","cookies":"zlex_token=abc; PHPSESSID=p1","site_token":"abc"}]"""
+        val back = Session.decodeAccounts(raw)
+        assertEquals(1, back.size)
+        assertEquals("abc", back[0].siteToken)
+        assertEquals("uid:10001", back[0].key)
+    }
+
+    @Test
+    fun `还没拿到 UID 时 key 用官网 token 前缀`() {
+        assertEquals("site:abcdefghijkl", Account(siteToken = "abcdefghijklmnop").key)
     }
 
     @Test
