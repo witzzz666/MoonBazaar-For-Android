@@ -32,10 +32,19 @@ object SiteCookie {
         }
         if (fromWeb != null) return fromWeb
         Session.currentCookies?.let { return it }
+        return storedFallback()
+    }
+
+    /** 存档里没有整串 Cookie 时，用拆出来的 token / 会话 id 拼一份（二者都为空则 null）。 */
+    private fun storedFallback(): String? {
         val token = Session.currentSiteToken.orEmpty()
-        if (token.isBlank()) return null
         val sess = Session.currentSiteSession.orEmpty()
-        return if (sess.isBlank()) "$TOKEN_NAME=$token" else "$TOKEN_NAME=$token; $SESSION_NAME=$sess"
+        return when {
+            token.isNotBlank() && sess.isNotBlank() -> "$TOKEN_NAME=$token; $SESSION_NAME=$sess"
+            token.isNotBlank() -> "$TOKEN_NAME=$token"
+            sess.isNotBlank() -> "$SESSION_NAME=$sess"
+            else -> null
+        }
     }
 
     /**
@@ -52,12 +61,7 @@ object SiteCookie {
         } catch (_: Exception) {
             return false
         }
-        val stored = Session.currentCookies ?: run {
-            val token = Session.currentSiteToken.orEmpty()
-            if (token.isBlank()) return false
-            val sess = Session.currentSiteSession.orEmpty()
-            if (sess.isBlank()) "$TOKEN_NAME=$token" else "$TOKEN_NAME=$token; $SESSION_NAME=$sess"
-        }
+        val stored = Session.currentCookies ?: storedFallback() ?: return false
         val existing = try {
             cm.getCookie(url)
         } catch (_: Exception) {
@@ -96,13 +100,18 @@ object SiteCookie {
 
     fun read(url: String = AppConfig.SITE_URL): String? = pick(raw(url), TOKEN_NAME)
 
-    /** 读出完整 Cookie 串（含 `zlex_token`、`PHPSESSID` 等全部条目）并存进当前账号。 */
+    /**
+     * 读出完整 Cookie 串（**全部条目**，不要求包含 `zlex_token`）并存进当前账号。
+     */
     fun sync(sessionToken: String? = null): Boolean {
         val cookie = raw() ?: return false
-        val token = pick(cookie, TOKEN_NAME) ?: return false
+        if (!SiteLogin.hasLoginCookie(cookie)) return false
+        val token = pick(cookie, TOKEN_NAME).orEmpty()
         val sess = pick(cookie, SESSION_NAME).orEmpty()
-        if (sessionToken == null && token == Session.currentSiteToken &&
-            sess == Session.currentSiteSession.orEmpty() && cookie == Session.currentCookies
+        if (sessionToken == null &&
+            token == Session.currentSiteToken.orEmpty() &&
+            sess == Session.currentSiteSession.orEmpty() &&
+            cookie == Session.currentCookies
         ) {
             return false
         }
