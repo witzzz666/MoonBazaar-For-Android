@@ -46,6 +46,12 @@ object AppConfig {
     const val SITE_REFER_LIST_API: String = "$SITE_REFER_URL?action=referral_list"
     const val SITE_WITHDRAW_URL: String = "$SITE_HOME_URL/withdraw"
 
+    // 官网「游戏」页（含模拟交易等小游戏）
+    const val SITE_LOTTERY_URL: String = "$SITE_HOME_URL/lottery.php"
+
+    // 运气游戏的只读接口（GET，?action=room_info 返回房间与自动加入设置）
+    const val SITE_LOTTERY_API: String = "$SITE_URL/lottery_play.php"
+
     // Custom-scheme callback resuming the app after OAuth.
     const val CALLBACK_URI: String = "mnb://auth/callback"
 
