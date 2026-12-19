@@ -92,6 +92,36 @@ object SiteApi {
         val instantStock: Int = 0
     )
 
+    /**
+     * 运气游戏「即时幸运房间」的只读状态（`GET /lottery_play.php?action=room_info`）。
+     *
+     * 站点页面每 3 秒轮询同一个接口；奖池由 `currentPlayers * entryCost` 算出。
+     * 加入房间 / 转盘都是 POST 且会改动账号数据，只在用户点按钮时发送，App 自身绝不主动触发。
+     */
+    data class LotteryRoom(
+        val entryCost: Int = 0,
+        val maxPlayers: Int = 0,
+        val currentPlayers: Int = 0,
+        val alreadyJoined: Boolean = false,
+        val autoJoinEnabled: Boolean = false,
+        val autoJoinAmount: Int = 0,
+        val isAdmin: Boolean = false
+    ) {
+        val prizeGc: Int get() = entryCost * currentPlayers
+        val full: Boolean get() = maxPlayers > 0 && currentPlayers >= maxPlayers
+    }
+
+    /** 一次转盘/加入房间的结果。 */
+    data class LotteryAction(
+        val ok: Boolean = false,
+        val message: String = "",
+        val isWin: Boolean = false,
+        val amountChange: String = "",
+        val newBalance: String = "",
+        val winRate: String = "",
+        val loseRate: String = ""
+    )
+
     // ===== HTTP =====
 
     private fun get(url: String, cookies: String, json: Boolean): Pair<String?, String> {
@@ -115,6 +145,98 @@ object SiteApi {
             Log.w("SiteApi", "GET $url failed: ${e.message}")
             Pair(null, "网络请求失败：${e.message}")
         }
+    }
+
+    /**
+     * 表单 POST（`application/x-www-form-urlencoded`），只用于「运气游戏」这类用户主动触发的操作。
+     * 只读接口一律走 [get]。
+     */
+    private fun postForm(
+        url: String,
+        cookies: String,
+        fields: Map<String, String>
+    ): Pair<String?, String> {
+        return try {
+            val form = okhttp3.FormBody.Builder()
+            fields.forEach { (k, v) -> form.add(k, v) }
+            val b = Request.Builder()
+                .url(url)
+                .header("User-Agent", UA)
+                .header("Accept", "application/json")
+                .header("X-Requested-With", "XMLHttpRequest")
+                .post(form.build())
+            if (cookies.isNotBlank()) b.header("Cookie", cookies)
+            client.newCall(b.build()).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    Log.w("SiteApi", "POST $url -> ${resp.code} len=${body.length}")
+                    Pair(null, "官网返回 HTTP ${resp.code}")
+                } else {
+                    Pair(body, "")
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("SiteApi", "POST $url failed: ${e.message}")
+            Pair(null, "网络请求失败：${e.message}")
+        }
+    }
+
+    // ===== 游戏（运气游戏） =====
+
+    /** 只读：房间状态 + 自动加入设置。 */
+    fun lotteryRoom(cookies: String): Pair<LotteryRoom?, String> {
+        if (cookies.isBlank()) return Pair(null, "官网登录态已失效，请重新登录后再试")
+        val (body, err) = get("${AppConfig.SITE_LOTTERY_API}?action=room_info", cookies, json = true)
+        if (body == null) return Pair(null, err)
+        val room = parseLotteryRoom(body) ?: return Pair(null, "无法解析游戏房间信息")
+        Log.i("SiteApi", "lottery room ${room.currentPlayers}/${room.maxPlayers} cost=${room.entryCost}")
+        return Pair(room, "")
+    }
+
+    /** `{"success":true,"room":{…},"user_config":{…},"is_admin":false}`。 */
+    internal fun parseLotteryRoom(body: String): LotteryRoom? {
+        val o = runCatching { JSONObject(body) }.getOrNull() ?: return null
+        if (!o.optBoolean("success", false)) return null
+        val r = o.optJSONObject("room") ?: return null
+        val cfg = o.optJSONObject("user_config")
+        return LotteryRoom(
+            entryCost = r.optInt("entry_cost", 0),
+            maxPlayers = r.optInt("max_players", 0),
+            currentPlayers = r.optInt("current_players", 0),
+            alreadyJoined = r.optBoolean("already_joined", false),
+            autoJoinEnabled = cfg?.optBoolean("auto_join_enabled", false) ?: false,
+            autoJoinAmount = cfg?.optInt("auto_join_amount", 0) ?: 0,
+            isAdmin = o.optBoolean("is_admin", false)
+        )
+    }
+
+    /** 会改动账号数据：只在用户点「加入房间」时调用。 */
+    fun joinLotteryRoom(cookies: String): Pair<LotteryAction?, String> = lotteryAction(cookies, "join_room")
+
+    /** 会改动账号数据：只在用户点「转一次」时调用。 */
+    fun spinLottery(cookies: String): Pair<LotteryAction?, String> = lotteryAction(cookies, "spin")
+
+    private fun lotteryAction(cookies: String, action: String): Pair<LotteryAction?, String> {
+        if (cookies.isBlank()) return Pair(null, "官网登录态已失效，请重新登录后再试")
+        val (body, err) = postForm(AppConfig.SITE_LOTTERY_API, cookies, mapOf("action" to action))
+        if (body == null) return Pair(null, err)
+        val act = parseLotteryAction(body) ?: return Pair(null, "无法解析游戏返回")
+        Log.i("SiteApi", "lottery $action ok=${act.ok} msg=${act.message}")
+        return Pair(act, if (act.ok) "" else act.message.ifEmpty { "操作失败" })
+    }
+
+    internal fun parseLotteryAction(body: String): LotteryAction? {
+        val o = runCatching { JSONObject(body) }.getOrNull() ?: return null
+        val stats = o.optJSONObject("new_stats")
+        return LotteryAction(
+            ok = o.optBoolean("success", false),
+            message = o.optString("message"),
+            isWin = o.optBoolean("is_win", false),
+            amountChange = o.optString("amount_change"),
+            newBalance = o.optString("new_balance"),
+            winRate = stats?.optString("win_rate").orEmpty(),
+            loseRate = stats?.optString("lose_rate").orEmpty()
+        )
     }
 
     // ===== 主页 =====
