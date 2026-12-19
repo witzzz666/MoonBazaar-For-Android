@@ -199,4 +199,72 @@ class SiteApiParseTest {
         assertEquals("", ban.banReason)
         assertEquals("", ban.uid)
     }
+
+    // ---- lottery room (read only endpoint) ----
+
+    @Test
+    fun parsesLotteryRoom() {
+        val body = """
+            {"success":true,
+             "room":{"entry_cost":5,"max_players":36,"current_players":9,
+                     "already_joined":true,
+                     "participants":[{"is_me":true},{"is_me":false}]},
+             "user_config":{"auto_join_enabled":true,"auto_join_amount":100},
+             "is_admin":false}
+        """.trimIndent()
+        val room = SiteApi.parseLotteryRoom(body)!!
+        assertEquals(5, room.entryCost)
+        assertEquals(36, room.maxPlayers)
+        assertEquals(9, room.currentPlayers)
+        assertTrue(room.alreadyJoined)
+        assertTrue(room.autoJoinEnabled)
+        assertEquals(100, room.autoJoinAmount)
+        assertFalse(room.isAdmin)
+        // prize = entry_cost * current_players
+        assertEquals(45, room.prizeGc)
+        assertFalse(room.full)
+    }
+
+    @Test
+    fun lotteryRoomFullAndDefaults() {
+        val body = """{"success":true,"room":{"entry_cost":2,"max_players":3,"current_players":3}}"""
+        val room = SiteApi.parseLotteryRoom(body)!!
+        assertTrue(room.full)
+        assertFalse(room.alreadyJoined)
+        assertFalse(room.autoJoinEnabled)
+        assertEquals(0, room.autoJoinAmount)
+        assertEquals(6, room.prizeGc)
+    }
+
+    @Test
+    fun lotteryRoomRejectsFailureAndGarbage() {
+        assertEquals(null, SiteApi.parseLotteryRoom("""{"success":false,"message":"login"}"""))
+        assertEquals(null, SiteApi.parseLotteryRoom("""{"success":true}"""))
+        assertEquals(null, SiteApi.parseLotteryRoom("not json"))
+    }
+
+    @Test
+    fun parsesLotterySpinResult() {
+        val body = """
+            {"success":true,"is_win":true,"amount_change":"12","new_balance":"540.5",
+             "message":"you won 12 GC",
+             "new_stats":{"win_rate":"31.2","lose_rate":"68.8"}}
+        """.trimIndent()
+        val act = SiteApi.parseLotteryAction(body)!!
+        assertTrue(act.ok)
+        assertTrue(act.isWin)
+        assertEquals("12", act.amountChange)
+        assertEquals("540.5", act.newBalance)
+        assertEquals("31.2", act.winRate)
+        assertEquals("68.8", act.loseRate)
+    }
+
+    @Test
+    fun parsesLotteryFailure() {
+        val act = SiteApi.parseLotteryAction("""{"success":false,"message":"not enough GC"}""")!!
+        assertFalse(act.ok)
+        assertEquals("not enough GC", act.message)
+        assertFalse(act.isWin)
+        assertEquals("", act.winRate)
+    }
 }
