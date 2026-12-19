@@ -5,6 +5,10 @@ import androidx.lifecycle.viewModelScope
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -185,6 +189,9 @@ class MainViewModel : ViewModel() {
 
     private val _ban = MutableStateFlow<BanState>(BanState())
     val ban: StateFlow<BanState> = _ban.asStateFlow()
+
+    private val _lottery = MutableStateFlow(LotteryUi())
+    val lottery: StateFlow<LotteryUi> = _lottery.asStateFlow()
 
     // ---- 多账号 ----
     val accounts: StateFlow<List<Account>> = Session.accounts
@@ -384,6 +391,9 @@ class MainViewModel : ViewModel() {
     /** 清空所有与账号相关的界面数据（切换账号 / 登出时必须调用，否则会残留上一个账号的信息）。 */
     private fun clearAccountUiState(note: String) {        _home.value = HomeUi()
         _ban.value = BanState()
+        _lottery.value = LotteryUi()
+        stopAutoSpin()
+        clearAutoSpinLog()
         _tx.value = TxUi()
         _redeem.value = RedemptionUiState()
         _referral.value = ReferralUiState()
@@ -840,6 +850,237 @@ class MainViewModel : ViewModel() {
         }
     }
 
+    // ===== 游戏（运气游戏，只读轮询） =====
+
+    /** 读「即时幸运房间」状态；[silent] 为 true 时不显示 loading（3 秒轮询用）。 */
+    fun loadLottery(silent: Boolean = false) {
+        val token = beginAccountRequest()
+        if (!hasAccount()) return
+        if (_ban.value.banned) return
+        if (!silent) _lottery.value = _lottery.value.copy(loading = true, error = "")
+        launchInAccountScope { generation ->
+            var acct = Session.accountFor(token)
+            var r = SiteApi.lotteryRoom(siteCookieOf(acct))
+            if (r.first == null) {
+                SiteRefresh.refresh(minGapMs = 0L)
+                acct = Session.accountFor(token)
+                r = SiteApi.lotteryRoom(siteCookieOf(acct))
+            }
+            if (!isCurrentScope(generation)) return@launchInAccountScope
+            val room = r.first
+            _lottery.value = if (room == null) {
+                _lottery.value.copy(loading = false, error = r.second.ifEmpty { "无法读取游戏房间" })
+            } else {
+                _lottery.value.copy(loading = false, room = room, error = "")
+            }
+        }
+    }
+
+    /** 会改动账号：用户点「加入房间」才调用。 */
+    fun joinLotteryRoom() {
+        val token = beginAccountRequest()
+        if (!hasAccount() || _ban.value.banned) return
+        _lottery.value = _lottery.value.copy(joining = true, error = "", roomNotice = "")
+        launchInAccountScope { generation ->
+            val acct = Session.accountFor(token)
+            val (act, err) = SiteApi.joinLotteryRoom(siteCookieOf(acct))
+            if (!isCurrentScope(generation)) return@launchInAccountScope
+            _lottery.value = _lottery.value.copy(
+                joining = false,
+                roomNotice = act?.message.orEmpty(),
+                error = if (act == null) err else ""
+            )
+            loadLottery(silent = true)
+        }
+    }
+
+    /** 会改动账号：用户点「转一次」才调用。 */
+    fun spinLottery() {
+        val token = beginAccountRequest()
+        if (!hasAccount() || _ban.value.banned) return
+        _lottery.value = _lottery.value.copy(spinning = true, error = "", spinNotice = "")
+        launchInAccountScope { generation ->
+            val acct = Session.accountFor(token)
+            val (act, err) = SiteApi.spinLottery(siteCookieOf(acct))
+            if (!isCurrentScope(generation)) return@launchInAccountScope
+            val text = when {
+                act == null -> ""
+                act.ok -> buildString {
+                    append(act.message)
+                    // 官网文案里通常已经带了金额，重复时就不再追加
+                    val amount = act.amountChange.trimStart('-', '+')
+                    val already = amount.isNotBlank() && act.message.contains(amount)
+                    if (act.amountChange.isNotBlank() && !already) {
+                        append("　")
+                        append(if (act.isWin) "+" else "").append(act.amountChange)
+                        append(" GC")
+                    }
+                    if (act.winRate.isNotBlank() || act.loseRate.isNotBlank()) {
+                        append("\n胜率 ").append(act.winRate.ifEmpty { "—" })
+                        append(" · 负率 ").append(act.loseRate.ifEmpty { "—" })
+                    }
+                }
+                else -> act.message
+            }
+            _lottery.value = _lottery.value.copy(
+                spinning = false,
+                spinNotice = text,
+                lastWin = act?.takeIf { it.ok }?.isWin,
+                error = if (act == null) err else ""
+            )
+            loadLottery(silent = true)
+        }
+    }
+
+    // ---- 自动抽奖（多线程反复调用 spin，只有用户点了「开始」才会跑）
+    private val _autoSpin = MutableStateFlow(AutoSpinUi())
+    val autoSpin: StateFlow<AutoSpinUi> = _autoSpin.asStateFlow()
+
+    private var autoSpinJob: Job? = null
+    private val autoSpinQueue = java.util.ArrayDeque<AutoSpinLine>()
+    private var autoSpins = 0
+    private var autoWins = 0
+    private var autoLosses = 0
+    private var autoNet = 0.0
+    private var autoBalance = ""
+    @Volatile private var autoIntervalMs = 0
+    @Volatile private var autoStopProfit = 0.0
+    @Volatile private var autoStopLoss = 0.0
+
+    fun startAutoSpin(
+        threads: Int,
+        mode: String,
+        safe: Boolean = false,
+        intervalMs: Int = 0,
+        stopProfit: Double = 0.0,
+        stopLoss: Double = 0.0
+    ) {
+        if (_autoSpin.value.running) return
+        val n = threads.coerceIn(1, 128)
+        autoIntervalMs = if (safe) intervalMs.coerceIn(0, 60_000) else 0
+        autoStopProfit = if (safe) stopProfit.coerceAtLeast(0.0) else 0.0
+        autoStopLoss = if (safe) stopLoss.coerceAtLeast(0.0) else 0.0
+        synchronized(autoSpinQueue) {
+            autoSpinQueue.clear()
+            autoSpins = 0; autoWins = 0; autoLosses = 0; autoNet = 0.0; autoBalance = ""
+        }
+        _autoSpin.value = AutoSpinUi(
+            running = true, threads = n, mode = mode, safe = safe,
+            intervalMs = autoIntervalMs
+        )
+        autoSpinJob = viewModelScope.launch(Dispatchers.IO) {
+            val publisher = launch {
+                while (isActive) {
+                    delay(200L)
+                    publishAutoSpin()
+                }
+            }
+            try {
+                supervisorScope {
+                    repeat(n) { index -> launch { autoSpinWorker(index) } }
+                }
+            } finally {
+                publisher.cancel()
+                publishAutoSpin()
+                _autoSpin.value = _autoSpin.value.copy(running = false)
+                autoSpinJob = null
+            }
+        }
+    }
+
+    fun stopAutoSpin() {
+        _autoSpin.value = _autoSpin.value.copy(running = false)
+        autoSpinJob?.cancel()
+        autoSpinJob = null
+    }
+
+    fun clearAutoSpinLog() {
+        synchronized(autoSpinQueue) { autoSpinQueue.clear() }
+        _autoSpin.value = _autoSpin.value.copy(lines = emptyList())
+    }
+
+    private suspend fun autoSpinWorker(index: Int) {
+        while (currentCoroutineContext().isActive) {
+            if (!_autoSpin.value.running) return
+            val acct = Session.accountFor(null) ?: return
+            val cookie = siteCookieOf(acct)
+            if (cookie.isBlank()) {
+                pushAutoLine(AutoSpinLine(timeText(), "#${index + 1} 没有可用的官网 Cookie"))
+                return
+            }
+            val (act, err) = SiteApi.spinLottery(cookie)
+            if (act == null) {
+                pushAutoLine(AutoSpinLine(timeText(), "#${index + 1} 请求失败：$err"))
+                delay(1500L)
+                continue
+            }
+            val delta = act.amountChange.replace(",", "").toDoubleOrNull() ?: 0.0
+            var stopReason = ""
+            synchronized(autoSpinQueue) {
+                autoSpins++
+                autoNet += delta
+                if (act.ok && act.isWin) autoWins++ else if (act.ok) autoLosses++
+                if (act.newBalance.isNotBlank()) autoBalance = act.newBalance
+                // 安全模式：达到净盈利 / 净亏损阈值就停手
+                if (autoStopProfit > 0.0 && autoNet >= autoStopProfit) {
+                    stopReason = "已赚到 ${bigText(autoStopProfit)} GC，自动停止"
+                } else if (autoStopLoss > 0.0 && autoNet <= -autoStopLoss) {
+                    stopReason = "已亏到 ${bigText(autoStopLoss)} GC，自动停止"
+                }
+            }
+            val sign = if (delta > 0) "+" else ""
+            val head = if (act.ok) (if (act.isWin) "赢" else "输") else "失败"
+            val amount = if (act.amountChange.isNotBlank()) " $sign${act.amountChange} GC" else ""
+            pushAutoLine(
+                AutoSpinLine(
+                    timeText(),
+                    "#${index + 1} $head$amount" + if (act.ok) "" else " ${act.message}",
+                    act.ok
+                )
+            )
+            if (stopReason.isNotEmpty()) {
+                pushAutoLine(AutoSpinLine(timeText(), stopReason))
+                _autoSpin.value = _autoSpin.value.copy(running = false, stopReason = stopReason)
+                autoSpinJob?.cancel()
+                return
+            }
+            if (autoIntervalMs > 0) delay(autoIntervalMs.toLong())
+        }
+    }
+
+    private fun bigText(v: Double): String =
+        java.math.BigDecimal.valueOf(v).stripTrailingZeros().toPlainString()
+
+    private fun pushAutoLine(line: AutoSpinLine) {
+        synchronized(autoSpinQueue) {
+            autoSpinQueue.addLast(line)
+            while (autoSpinQueue.size > 400) autoSpinQueue.removeFirst()
+        }
+    }
+
+    private fun publishAutoSpin() {
+        val snapshot: List<AutoSpinLine>
+        val spins: Int
+        val wins: Int
+        val losses: Int
+        val net: String
+        val balance: String
+        synchronized(autoSpinQueue) {
+            snapshot = autoSpinQueue.toList()
+            spins = autoSpins; wins = autoWins; losses = autoLosses; balance = autoBalance
+            net = java.math.BigDecimal.valueOf(autoNet)
+                .setScale(2, java.math.RoundingMode.HALF_UP)
+                .stripTrailingZeros().toPlainString()
+        }
+        _autoSpin.value = _autoSpin.value.copy(
+            spins = spins, wins = wins, losses = losses, netGc = net,
+            balance = balance, lines = snapshot
+        )
+    }
+
+    private fun timeText(): String =
+        java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+
     /**
      * 提交提现：Worker API 已弃用，而且官网提交属于**写接口**，App 不会自动发送。
      * 这里只给出提示与官网入口，由用户自己在网页里完成。
@@ -924,4 +1165,16 @@ data class ReferralUiState(
     val uidLink: String = "",       // 数值邀请链接（必有）
     val customCode: String = "",    // 自定义邀请码（可能未设置）
     val customLink: String = ""     // 自定义链接（可能未设置）
+)
+
+// 游戏页（运气游戏房间状态 + 最近一次转盘结果）
+data class LotteryUi(
+    val loading: Boolean = false,
+    val joining: Boolean = false,
+    val spinning: Boolean = false,
+    val room: SiteApi.LotteryRoom? = null,
+    val roomNotice: String = "",   // 加入房间的结果，显示在房间卡片里
+    val spinNotice: String = "",   // 转盘结果，显示在命运转盘卡片里
+    val error: String = "",
+    val lastWin: Boolean? = null
 )
