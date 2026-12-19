@@ -27,6 +27,7 @@ import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -66,13 +67,15 @@ import android.content.ClipboardManager
 import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import top.witzzz.moonbazaar.data.Account
 import top.witzzz.moonbazaar.data.AppConfig
 import top.witzzz.moonbazaar.data.SiteCookie
 
 private enum class Tab(val label: String) {
-    Home("首页"), Surveys("问卷"), Tx("交易"), Redeem("兑换"), Referral("邀请"), Withdraw("提现")
+    Home("首页"), Surveys("问卷"), Tx("交易"), Redeem("兑换"), Referral("邀请"), Withdraw("提现"),
+    Lottery("游戏")
 }
 
 @Composable
@@ -82,6 +85,7 @@ fun MoonApp(
     onStartLogin: () -> Unit
 ) {
     var tabIndex by rememberSaveable { mutableIntStateOf(0) }
+    var autoSpinKind by rememberSaveable { mutableIntStateOf(0) } // 0 关闭 / 1 危险 / 2 安全
     val tabs = Tab.entries
     val ban by vm.ban.collectAsState()
     val accounts by vm.accounts.collectAsState()
@@ -96,7 +100,10 @@ fun MoonApp(
     // 返回键：抽屉开着先关抽屉；否则要连按两次才退出（第一次提示）。
     var lastBackAt by remember { mutableLongStateOf(0L) }
     BackHandler {
-        if (drawerState.isOpen) {
+        if (autoSpinKind != 0) {
+            vm.stopAutoSpin()
+            autoSpinKind = 0
+        } else if (drawerState.isOpen) {
             scope.launch { drawerState.close() }
         } else {
             val now = SystemClock.elapsedRealtime()
@@ -245,13 +252,28 @@ fun MoonApp(
     ) {
         Scaffold(
             topBar = {
-                AppTopBar(
-                    title = tabs[tabIndex].label,
-                    onMenu = { scope.launch { drawerState.open() } }
-                )
+                if (autoSpinKind != 0) {
+                    AppTopBar(
+                        title = if (autoSpinKind == 2) "自动抽奖（安全）" else "自动抽奖（危险）",
+                        onMenu = {
+                            vm.stopAutoSpin()
+                            autoSpinKind = 0
+                        },
+                        menuText = "✕ 关闭"
+                    )
+                } else {
+                    AppTopBar(
+                        title = tabs[tabIndex].label,
+                        onMenu = { scope.launch { drawerState.open() } }
+                    )
+                }
             }
         ) { inner ->
             val m = Modifier.padding(inner)
+            if (autoSpinKind != 0) {
+                AutoSpinScreen(vm, safe = autoSpinKind == 2, modifier = m)
+                return@Scaffold
+            }
             when (tabs[tabIndex]) {
                 Tab.Home -> HomeScreen(vm, onStartLogin, { scope.launch { drawerState.open() } }, m)
                 Tab.Surveys -> if (ban.banned) BannedScreen(ban.reason, m, "问卷") else SurveysScreen(vm, m)
@@ -259,6 +281,13 @@ fun MoonApp(
                 Tab.Redeem -> if (ban.banned) BannedScreen(ban.reason, m, "兑换") else RedeemScreen(vm, openUrl, m)
                 Tab.Referral -> if (ban.banned) BannedScreen(ban.reason, m, "邀请") else ReferralScreen(vm, openUrl, m)
                 Tab.Withdraw -> if (ban.banned) BannedScreen(ban.reason, m, "提现") else WithdrawScreen(vm, m)
+                Tab.Lottery -> if (ban.banned) {
+                    BannedScreen(ban.reason, m, "游戏")
+                } else {
+                    // 原生游戏页：房间状态走官网只读接口（每 3 秒轮询），
+                    // 加入房间 / 转盘这类会改动账号的 POST 只在用户点按钮时发送。
+                    LotteryScreen(vm, m, onOpenAutoSpin = { autoSpinKind = it })
+                }
             }
         }
     }
@@ -266,13 +295,13 @@ fun MoonApp(
 
 /** 顶部栏：打开侧边栏 + 当前页标题。 */
 @Composable
-private fun AppTopBar(title: String, onMenu: () -> Unit) {
+private fun AppTopBar(title: String, onMenu: () -> Unit, menuText: String = "☰  菜单") {
     Surface(tonalElevation = 3.dp) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            TextButton(onClick = onMenu) { Text("☰  菜单", fontWeight = FontWeight.Bold) }
+            TextButton(onClick = onMenu) { Text(menuText, fontWeight = FontWeight.Bold) }
             Spacer(Modifier.width(6.dp))
             Text(title, style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold)
@@ -1121,6 +1150,163 @@ private fun WithdrawProduct.descriptionText(): String {
         if (descZh.isBlank() && categoryZh.isBlank()) return ""
         if (categoryZh.isNotBlank()) append("[").append(categoryZh).append("] ")
         append(descZh)
+    }
+}
+
+// =============================== 游戏（原生页）
+@Composable
+private fun LotteryScreen(vm: MainViewModel, modifier: Modifier, onOpenAutoSpin: (Int) -> Unit) {
+    val ui by vm.lottery.collectAsState()
+    val ban by vm.ban.collectAsState()
+
+    // 只读轮询：站点页面自己也是 3 秒刷一次 room_info
+    LaunchedEffect(Unit) {
+        vm.loadLottery()
+        while (true) {
+            delay(3000L)
+            vm.loadLottery(silent = true)
+        }
+    }
+
+    Column(
+        modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp)
+    ) {
+        Text("游戏大厅", style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(4.dp))
+        Text("不要挑战命运", style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.outline)
+        Spacer(Modifier.height(16.dp))
+
+        // ---- 即时幸运房间（多人）
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp)) {
+                Text("即时幸运房间（多人）", fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(8.dp))
+                val room = ui.room
+                if (room == null) {
+                    Text(if (ui.loading) "读取房间状态…" else (ui.error.ifEmpty { "暂无房间数据" }),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (ui.error.isNotEmpty()) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.outline)
+                } else {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("${room.currentPlayers} / ${room.maxPlayers} 人",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.weight(1f))
+                        Text(if (room.alreadyJoined) "已加入" else if (room.full) "已满员" else "未加入",
+                            color = if (room.alreadyJoined) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.outline,
+                            style = MaterialTheme.typography.bodyMedium)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = {
+                            if (room.maxPlayers <= 0) 0f
+                            else (room.currentPlayers.toFloat() / room.maxPlayers).coerceIn(0f, 1f)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(Modifier.fillMaxWidth()) {
+                        Text("每人投入 ${room.entryCost} GC",
+                            style = MaterialTheme.typography.bodyMedium)
+                        Spacer(Modifier.weight(1f))
+                        Text("当前奖池 ${room.prizeGc} GC", fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                            style = MaterialTheme.typography.bodyMedium)
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "自动加入：" + if (room.autoJoinEnabled) "已开启（每次 ${room.autoJoinAmount} GC）" else "未开启",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Button(
+                        onClick = { vm.joinLotteryRoom() },
+                        enabled = !ui.joining && !room.alreadyJoined && !room.full
+                    ) {
+                        Text(
+                            when {
+                                ui.joining -> "加入中…"
+                                room.alreadyJoined -> "已加入房间"
+                                else -> "加入房间（${room.entryCost} GC）"
+                            }
+                        )
+                    }
+                    if (ui.roomNotice.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(ui.roomNotice, style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.outline)
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        // ---- 命运转盘（单人）
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp)) {
+                Text("命运转盘（单人）", fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(6.dp))
+                Text("立即开奖，结果与胜率由官网返回。", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.outline)
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = { vm.spinLottery() }, enabled = !ui.spinning) {
+                    Text(if (ui.spinning) "处理中…" else "转一次")
+                }
+                // 转盘结果就留在本卡片里，按输赢着色
+                if (ui.spinNotice.isNotEmpty()) {
+                    Spacer(Modifier.height(12.dp))
+                    val win = ui.lastWin
+                    Card(
+                        Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(
+                            containerColor = when (win) {
+                                true -> Color(0xFFE3F5E8)
+                                false -> Color(0xFFFDE7E6)
+                                null -> MaterialTheme.colorScheme.surfaceVariant
+                            }
+                        )
+                    ) {
+                        Text(
+                            ui.spinNotice, Modifier.padding(12.dp),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = when (win) {
+                                true -> Color(0xFF1B5E20)
+                                false -> Color(0xFFB3261E)
+                                null -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+        OutlinedButton(
+            onClick = { onOpenAutoSpin(1) },
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("自动抽奖（危险）") }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(
+            onClick = { onOpenAutoSpin(2) },
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("自动抽奖（安全）") }
+
+        if (ban.banned) {
+            Spacer(Modifier.height(12.dp))
+            Text("账号已被封禁，游戏不可用。", color = MaterialTheme.colorScheme.error)
+        }
+        Spacer(Modifier.height(24.dp))
     }
 }
 
