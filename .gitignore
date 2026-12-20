@@ -18,3 +18,4 @@ local.properties
 /.git
 /signature/MoonbazaarRelease.jks
 keystore.properties
+/signature/keystore.b64
