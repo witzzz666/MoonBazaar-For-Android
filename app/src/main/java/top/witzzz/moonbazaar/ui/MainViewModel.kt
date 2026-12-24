@@ -45,8 +45,11 @@ data class HomeUi(
     val loading: Boolean = false,
     val gc: String = "—",
     val account: AccountInfo = AccountInfo(),
-    val qualityScore: Int = 0
+    val qualityScore: Int = 0,
+    val loadingStage: HomeLoadingStage = HomeLoadingStage.SESSION
 )
+
+enum class HomeLoadingStage { SESSION, ACCOUNT, RETRY }
 
 data class BanState(val banned: Boolean = false, val reason: String = "", val date: String = "")
 
@@ -450,13 +453,17 @@ class MainViewModel : ViewModel() {
     fun loadHome() {
         val token = beginAccountRequest()
         if (!hasAccount()) return
-        _home.value = _home.value.copy(loading = true)
+        _home.value = _home.value.copy(loading = true, loadingStage = HomeLoadingStage.SESSION)
         launchInAccountScope { generation ->
             // 官网只读：账户页 HTML（资料）+ 提现页 HTML（余额）+ 问卷接口（质量分/地区）
             SiteRefresh.refreshIfStale()
+            if (!isCurrentScope(generation)) return@launchInAccountScope
+            _home.value = _home.value.copy(loadingStage = HomeLoadingStage.ACCOUNT)
             var acct = Session.accountFor(token)
             var r = SiteApi.home(siteCookieOf(acct))
             if (r.first == null) {
+                if (!isCurrentScope(generation)) return@launchInAccountScope
+                _home.value = _home.value.copy(loadingStage = HomeLoadingStage.RETRY)
                 SiteRefresh.refresh(minGapMs = 0L)
                 acct = Session.accountFor(token)
                 r = SiteApi.home(siteCookieOf(acct))
