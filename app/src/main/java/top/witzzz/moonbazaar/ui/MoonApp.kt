@@ -74,7 +74,7 @@ import top.witzzz.moonbazaar.data.AppConfig
 import top.witzzz.moonbazaar.data.SiteCookie
 
 private enum class Tab(val label: String) {
-    Home("首页"), Surveys("问卷"), Tx("交易"), Redeem("兑换"), Referral("邀请"), Withdraw("提现"),
+    Home("首页"), Surveys("问卷"), Tx("流水历史"), Redeem("兑换"), Referral("邀请"), Withdraw("提现"),
     Lottery("游戏")
 }
 
@@ -90,7 +90,6 @@ fun MoonApp(
     val ban by vm.ban.collectAsState()
     val accounts by vm.accounts.collectAsState()
     val currentKey by vm.currentKey.collectAsState()
-    val mb by vm.mbToken.collectAsState()
     // 不用 rememberSaveable：每次重建都从「关闭」开始，避免恢复上次展开状态而被自动打开
     val drawerState = remember { DrawerState(DrawerValue.Closed) }
     val scope = rememberCoroutineScope()
@@ -128,6 +127,19 @@ fun MoonApp(
     // 所有会把状态推到「已登录」的入口（登录、切换账号、登出、移除账号、初始化）
     // 都已经显式调用过 reloadAll()，再监听一次会导致每次切号都重复发一轮请求，
     // 反而放大旧响应与新账号交错的窗口。账号切换的时序由 ViewModel 的账号作用域统一保证。
+
+    // 仅首次进入主界面时等待首页，日常刷新不遮挡用户正在操作的页面。
+    val startupHome by vm.home.collectAsState()
+    var waiting by rememberSaveable { mutableStateOf(vm.home.value.loading && vm.auth.value is AuthUi.LoggedIn) }
+    if (waiting) {
+        LaunchedEffect(startupHome.loading) {
+            if (!startupHome.loading) waiting = false
+        }
+        if (startupHome.loading) {
+            StartupScreen(startupHome.loadingStage, onContinue = { waiting = false })
+            return
+        }
+    }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -231,20 +243,6 @@ fun MoonApp(
                         )
                     }
 
-                    // 启动时申请的 MoonBazaar 官方 token（只显示状态，不显示 token 本体）
-                    Spacer(Modifier.height(8.dp))
-                    HorizontalDivider()
-                    Column(Modifier.padding(horizontal = 28.dp, vertical = 8.dp)) {
-                        Text("MoonBazaar Token",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary)
-                        Text(
-                            mbTokenLine(mb),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (mb.ok) MaterialTheme.colorScheme.outline
-                            else MaterialTheme.colorScheme.error
-                        )
-                    }
                     Spacer(Modifier.height(12.dp))
                 }
             }
@@ -741,17 +739,15 @@ private fun TransactionsScreen(vm: MainViewModel, modifier: Modifier) {
         }
     }
 
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("交易流水", style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold)
-                Text(tx.message, style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.outline)
-            }
-            if (tx.records.isNotEmpty()) {
-                OutlinedButton(onClick = { vm.loadTransactions(0) },
-                    modifier = Modifier.height(34.dp)) { Text("刷新") }
+    Column(modifier.fillMaxSize()) {
+        if (tx.records.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text(tx.message, modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+                OutlinedButton(onClick = { vm.loadTransactions(0) }, enabled = !tx.loading) {
+                    Text("刷新")
+                }
             }
         }
         if (tx.records.isEmpty()) {
@@ -1376,33 +1372,6 @@ internal fun JsonBox(title: String, text: String) {
                 OutlinedButton(onClick = { open = !open }) { Text(if (open) "收起" else "展开") }
             }
         }
-    }
-}
-
-/** 侧边栏里 MoonBazaar token 的一行状态（不展示 token 本体）。 */
-private fun mbTokenLine(m: MbTokenUi): String = when {
-    m.loading -> "申请中…"
-    m.ok -> buildString {
-        append(if (m.expired) "已过期" else "已获取")
-        val left = remainText(m.expiresAt)
-        if (left.isNotBlank()) append(" · ").append(left)
-        if (m.scopeCount > 0) append(" · ").append(m.scopeCount).append(" 项权限")
-        if (m.hasRefresh) append(" · 可本地续期")
-    }
-    m.message.isNotBlank() -> m.message
-    else -> "未申请"
-}
-
-/** 把 expires_at（毫秒时间戳）转成粗略的剩余时长。 */
-private fun remainText(expiresAt: Long): String {
-    if (expiresAt <= 0L) return ""
-    val ms = expiresAt - System.currentTimeMillis()
-    if (ms <= 0L) return "已过期"
-    val minutes = ms / 60_000L
-    return when {
-        minutes >= 1440L -> "剩余 ${minutes / 1440L} 天"
-        minutes >= 60L -> "剩余 ${minutes / 60L} 小时"
-        else -> "剩余 ${minutes.coerceAtLeast(1L)} 分钟"
     }
 }
 
